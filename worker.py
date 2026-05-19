@@ -1,0 +1,827 @@
+"""
+AI-PEN 录音笔蓝牙管理工具 - BLE Worker
+"""
+
+import os, asyncio, datetime, struct
+from typing import Optional, List, Dict, Set
+
+from PyQt6.QtCore import QThread, pyqtSignal, QObject
+
+from bleak import BleakScanner
+
+from .constants import UUID_FFF1, UUID_FFE1, UUID_FFE2, FILE_FORMAT
+from .utils import crc16, fmt_size
+from .protocol import AIPenProtocol
+
+
+class AsyncThread(QThread):
+    """asyncio 后台线程"""
+
+    def __init__(self, worker):
+        super().__init__()
+        self.worker = worker
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def run(self):
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        self.worker.set_loop(self.loop)
+        self.loop.run_forever()
+
+    def stop(self):
+        if self.loop:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+
+
+class BleWorker(QObject):
+    # ── 信号 ──────────────────────────────────────
+    device_found = pyqtSignal(dict)
+    scan_finished = pyqtSignal()
+    connected = pyqtSignal(dict)
+    disconnected = pyqtSignal()
+    device_info = pyqtSignal(dict)
+    file_list_ready = pyqtSignal(list)
+    download_progress = pyqtSignal(int, int)
+    download_done = pyqtSignal(str, float)
+    download_error = pyqtSignal(str)
+    delete_done = pyqtSignal(str, bool)
+    reset_done = pyqtSignal(bool)
+    wifi_done = pyqtSignal(str, bool)
+    wifi_info = pyqtSignal(dict)
+    wifi_config = pyqtSignal(dict)
+    wifi_connected = pyqtSignal(bool, str)
+    wifi_ftp_ready = pyqtSignal(dict)
+    ftp_file_list_ready = pyqtSignal(list)
+    ftp_download_done = pyqtSignal(str, str)
+    ftp_download_error = pyqtSignal(str, str)
+    ftp_delete_done = pyqtSignal(str, bool)
+    ftp_clear_done = pyqtSignal(bool)
+    recording_started = pyqtSignal(bool)
+    recording_stopped = pyqtSignal(bool)
+    transcription_status = pyqtSignal(dict)
+    transcription_text = pyqtSignal(str)
+    ota_progress = pyqtSignal(int, int, str)
+    ota_completed = pyqtSignal(bool, str)
+    log_msg = pyqtSignal(str, str)
+    status_msg = pyqtSignal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
+        self._client: Optional[AIPenProtocol] = None
+        self._scanning = False
+        self._streaming = False
+        self._save_dir: str = os.path.expanduser("~")
+        self._current_device = None
+
+    def set_loop(self, loop: asyncio.AbstractEventLoop):
+        self.loop = loop
+
+    def submit(self, coro):
+        if self.loop and self.loop.is_running():
+            asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+    # ── 公开 API ──────────────────────────────────────
+    def start_scan(self, duration: float = 8.0, name_filter: str = "", show_all: bool = False):
+        self.submit(self._scan(duration, name_filter, show_all))
+
+    def stop_scan(self):
+        self._scanning = False
+
+    def connect_device(self, device):
+        self.submit(self._connect(device))
+
+    def disconnect_device(self):
+        self.submit(self._disconnect())
+
+    def refresh_info(self):
+        self.submit(self._refresh_info())
+
+    def list_files(self):
+        self.submit(self._list_files())
+
+    def download_file(self, filename: str, fmt_code: int, save_dir: str):
+        self.submit(self._download_file(filename, fmt_code, save_dir))
+
+    def delete_file(self, filename: str):
+        self.submit(self._delete_file(filename))
+
+    def reset_device(self):
+        self.submit(self._reset_device())
+
+    def power_off(self):
+        self.submit(self._power_off())
+
+    def get_wifi_info(self):
+        self.submit(self._get_wifi_info())
+
+    def get_wifi_config(self):
+        self.submit(self._get_wifi_config())
+
+    def auto_connect_wifi(self, ssid: str, password: str):
+        self.submit(self._auto_connect_wifi(ssid, password))
+
+    def set_wifi(self, enable: bool):
+        self.submit(self._set_wifi(enable))
+
+    def clear_all_files(self):
+        self.submit(self._clear_all_files())
+
+    def ftp_list_files(self, ftp_info: dict):
+        self.submit(self._ftp_list_files(ftp_info))
+
+    def ftp_download_file(self, filename: str, ftp_info: dict, save_dir: str):
+        self.submit(self._ftp_download_file(filename, ftp_info, save_dir))
+
+    def ftp_download_selected(self, files: list, ftp_info: dict, save_dir: str):
+        self.submit(self._ftp_download_selected(files, ftp_info, save_dir))
+
+    def ftp_delete_file(self, filename: str, ftp_info: dict):
+        self.submit(self._ftp_delete_file(filename, ftp_info))
+
+    def ftp_clear_all(self, ftp_info: dict):
+        self.submit(self._ftp_clear_all(ftp_info))
+
+    def start_recording(self):
+        self.submit(self._start_recording())
+
+    def stop_recording(self):
+        self.submit(self._stop_recording())
+
+    def pause_recording(self):
+        self.submit(self._pause_recording())
+
+    def resume_recording(self):
+        self.submit(self._resume_recording())
+
+    def get_record_state(self):
+        self.submit(self._get_record_state())
+
+    def get_transcription_status(self):
+        self.submit(self._get_transcription_status())
+
+    def set_realtime_asr(self, enable: bool):
+        self.submit(self._set_realtime_asr(enable))
+
+    def start_realtime_stream(self, save_dir: str = ""):
+        self._streaming = True
+        if save_dir:
+            self._save_dir = save_dir
+        self.submit(self._start_realtime_stream())
+
+    def stop_realtime_stream(self):
+        self._streaming = False
+        self.submit(self._stop_realtime_stream())
+
+    def query_fw_version(self):
+        self.submit(self._query_fw_version())
+
+    def start_ota_bluetooth(self, firmware_path: str):
+        self.submit(self._start_ota_bluetooth(firmware_path))
+
+    def start_ota_wifi(self, firmware_path: str, ftp_info: dict):
+        self.submit(self._start_ota_wifi(firmware_path, ftp_info))
+
+    # ── 内部异步实现 ─────────────────────────────────
+    async def _scan(self, duration: float, name_filter: str, show_all: bool):
+        self._scanning = True
+        self.log_msg.emit(f"🔍 开始扫描 (时长 {duration:.0f}s, 过滤: '{name_filter or '无'}')", "info")
+        self.status_msg.emit("正在扫描蓝牙设备...")
+        seen: Set[str] = set()
+
+        def cb(device, adv):
+            if not self._scanning:
+                return
+            addr = device.address
+            if addr in seen:
+                return
+            seen.add(addr)
+            name = device.name or adv.local_name or "Unknown"
+            rssi = adv.rssi if adv.rssi else getattr(device, "rssi", -100)
+            match = True
+            if name_filter and not show_all:
+                match = name_filter.lower() in name.lower()
+            elif not show_all and name_filter == "":
+                match = True
+            if match:
+                info = {"device": device, "name": name, "address": addr, "rssi": rssi or -100}
+                self.device_found.emit(info)
+                self.log_msg.emit(f"  发现: {name} [{addr}] RSSI={rssi}", "rx")
+
+        try:
+            async with BleakScanner(cb):
+                end_t = asyncio.get_event_loop().time() + duration
+                while self._scanning and asyncio.get_event_loop().time() < end_t:
+                    await asyncio.sleep(0.2)
+        except Exception as e:
+            self.log_msg.emit(f"扫描出错: {e}", "err")
+
+        self._scanning = False
+        self.scan_finished.emit()
+        self.log_msg.emit(f"✅ 扫描完成，共发现 {len(seen)} 台设备", "ok")
+        self.status_msg.emit("扫描完成")
+
+    async def _connect(self, device):
+        self.log_msg.emit(f"🔗 正在连接 {device.address} ...", "info")
+        self.status_msg.emit(f"正在连接 {device.address}...")
+        proto = AIPenProtocol(self)
+        ok = await proto.connect(device)
+        if ok:
+            self._client = proto
+            info = await proto.get_all_info()
+            self.connected.emit(info)
+            self.device_info.emit(info)
+            self.status_msg.emit(f"已连接: {device.name or device.address}")
+        else:
+            self.status_msg.emit("连接失败")
+
+    async def _disconnect(self):
+        if self._client:
+            await self._client.disconnect()
+            self._client = None
+        self._current_device = None
+        self.disconnected.emit()
+        self.status_msg.emit("已断开连接")
+
+    async def _refresh_info(self):
+        if not self._client:
+            return
+        info = await self._client.get_all_info()
+        self.device_info.emit(info)
+
+    async def _list_files(self):
+        if not self._client:
+            self.log_msg.emit("未连接设备", "warn")
+            return
+        self.log_msg.emit("📋 查询文件列表...", "info")
+        self.status_msg.emit("正在获取文件列表...")
+        files = await self._client.list_files()
+        self.file_list_ready.emit(files)
+        self.log_msg.emit(f"✅ 获取到 {len(files)} 个文件", "ok")
+        self.status_msg.emit(f"文件列表: {len(files)} 个文件")
+
+    async def _download_file(self, filename: str, fmt_code: int, save_dir: str):
+        if not self._client:
+            self.log_msg.emit("未连接设备", "warn")
+            return
+        self.log_msg.emit(f"📥 开始下载: {filename}", "info")
+        self.status_msg.emit(f"正在下载: {filename}")
+        result = await self._client.download_file(
+            filename, fmt_code, save_dir,
+            progress_cb=lambda cur, tot: self.download_progress.emit(cur, tot),
+        )
+        if result:
+            speed = result.get("speed_kbs", 0)
+            path = result.get("path", "")
+            self.download_done.emit(path, speed)
+            self.log_msg.emit(f"✅ 下载完成: {path} ({speed:.1f} KB/s)", "ok")
+            self.status_msg.emit(f"下载完成: {os.path.basename(path)}")
+        else:
+            self.download_error.emit(filename)
+            self.log_msg.emit(f"❌ 下载失败: {filename}", "err")
+            self.status_msg.emit("下载失败")
+
+    async def _delete_file(self, filename: str):
+        if not self._client:
+            return
+        self.log_msg.emit(f"🗑️  删除文件: {filename}", "info")
+        ok = await self._client.delete_file(filename)
+        self.delete_done.emit(filename, ok)
+        self.log_msg.emit(f"{'✅' if ok else '❌'} 删除{'成功' if ok else '失败'}: {filename}", "ok" if ok else "err")
+
+    async def _reset_device(self):
+        if not self._client:
+            return
+        self.log_msg.emit("🔄 重置设备...", "warn")
+        ok = await self._client.reset_device()
+        self.reset_done.emit(ok)
+        self.log_msg.emit(f"{'✅' if ok else '❌'} 重置{'成功' if ok else '失败'}", "ok" if ok else "err")
+
+    async def _power_off(self):
+        if not self._client:
+            return
+        self.log_msg.emit("🔌 关机...", "warn")
+        await self._client.power_off()
+
+    async def _get_wifi_info(self):
+        if not self._client:
+            return
+        self.log_msg.emit("📡 获取 WiFi 信息...", "info")
+        info = await self._client.get_wifi_info()
+        self.wifi_info.emit(info)
+
+    async def _get_wifi_config(self):
+        if not self._client:
+            return
+        self.log_msg.emit("📋 获取WiFi配置信息（SSID/密码）...", "info")
+        config = await self._client.get_wifi_config()
+        self.wifi_config.emit(config)
+
+    async def _set_wifi(self, enable: bool):
+        if not self._client:
+            return
+        action = "开启" if enable else "关闭"
+        self.log_msg.emit(f"📡 {action} WiFi...", "info")
+        ok = await self._client.set_wifi(enable)
+        self.wifi_done.emit(action, ok)
+        self.log_msg.emit(f"{'✅' if ok else '❌'} WiFi {action}{'成功' if ok else '失败'}", "ok" if ok else "err")
+
+    async def _clear_all_files(self):
+        if not self._client:
+            return
+        self.log_msg.emit("🗑️  清空所有录音文件...", "warn")
+        ok = await self._client.clear_all_files()
+        self.log_msg.emit(f"{'✅' if ok else '❌'} 清空{'成功' if ok else '失败'}", "ok" if ok else "err")
+
+    # ── 录音控制 ─────────────────────────────────────────────────
+    async def _start_recording(self):
+        if not self._client:
+            self.log_msg.emit("未连接设备", "warn")
+            return
+        self.log_msg.emit("🎤 开始录音...", "info")
+        result = await self._client.start_recording()
+        ok = result.get("ok", False)
+        error = result.get("error", "")
+        file_id = result.get("file_id", "")
+        if not ok:
+            self.log_msg.emit(f"❌ 录音失败: {error}", "err")
+            self.recording_started.emit(False)
+            return
+        self.log_msg.emit(f"✅ 录音开始  文件ID: {file_id}", "ok")
+        self.recording_started.emit(True)
+        self.transcription_status.emit({"_file_id": file_id})
+
+    async def _stop_recording(self):
+        if not self._client:
+            self.log_msg.emit("未连接设备", "warn")
+            return
+        self.log_msg.emit("⏹️ 停止录音...", "info")
+        result = await self._client.stop_recording()
+        ok = result.get("ok", False)
+        file_id = result.get("file_id", "")
+        self.log_msg.emit(f"{'✅' if ok else '❌'} 录音{'已停止' if ok else '停止失败'}  文件ID: {file_id}", "ok" if ok else "err")
+        self.recording_stopped.emit(ok)
+
+    async def _pause_recording(self):
+        if not self._client:
+            return
+        ok = await self._client.pause_recording()
+        self.log_msg.emit(f"{'✅' if ok else '❌'} 录音{'已暂停' if ok else '暂停失败'}", "ok" if ok else "err")
+        self.recording_started.emit(not ok)
+
+    async def _resume_recording(self):
+        if not self._client:
+            return
+        ok = await self._client.resume_recording()
+        self.log_msg.emit(f"{'✅' if ok else '❌'} 录音{'已恢复' if ok else '恢复失败'}", "ok" if ok else "err")
+
+    async def _get_record_state(self):
+        if not self._client:
+            return
+        state = await self._client.get_record_state()
+        self.transcription_status.emit({"_record_state": state})
+
+    # ── 实时转录 ─────────────────────────────────────────────────
+    async def _get_transcription_status(self):
+        if not self._client:
+            return
+        self.log_msg.emit("📝 获取转录状态...", "info")
+        status = await self._client.get_transcription_status()
+        self.transcription_status.emit(status)
+
+    async def _set_realtime_asr(self, enable: bool):
+        if not self._client:
+            return
+        action = "开启" if enable else "关闭"
+        self.log_msg.emit(f"📝 {action}实时转录...", "info")
+        ok = await self._client.set_realtime_asr(enable)
+        self.log_msg.emit(f"{'✅' if ok else '❌'} 实时转录{action}{'成功' if ok else '失败'}", "ok" if ok else "err")
+        self.transcription_status.emit({"_asr_set": enable, "_asr_ok": ok})
+
+    async def _start_realtime_stream(self):
+        if not self._client:
+            self.log_msg.emit("未连接设备", "warn")
+            return
+
+        ok = await self._client.set_realtime_asr(True)
+        if not ok:
+            self.log_msg.emit("⚠️ 实时转录开启失败，仍继续录音", "warn")
+        else:
+            self.log_msg.emit("✅ 实时转录已开启", "ok")
+
+        info = await self._client.get_all_info()
+        fmt_code = info.get("fmt_code", 0x03)
+        data_size = 240 if fmt_code == 0x02 else 288
+
+        result = await self._client.start_recording()
+        if not result.get("ok"):
+            error = result.get("error", "未知错误")
+            self.log_msg.emit(f"❌ 录音启动失败: {error}", "err")
+            self.recording_started.emit(False)
+            return
+
+        file_id = result.get("file_id", "")
+        self.log_msg.emit(f"✅ 实时转录录音开始  文件ID: {file_id}", "ok")
+        self.recording_started.emit(True)
+        self.transcription_status.emit({"_file_id": file_id, "_stream_mode": True})
+
+        proto = self._client
+        raw_chunks: Dict[int, bytes] = {}
+        asr_buf = b""
+        asr_state = 0
+        pkt_counter = 0
+
+        self.log_msg.emit("📡 开始接收实时音频流...", "info")
+
+        while self._streaming:
+            pkt = None
+            try:
+                pkt = await asyncio.wait_for(proto._stream_queue.get(), timeout=0.2)
+            except asyncio.TimeoutError:
+                pass
+
+            if pkt is None:
+                try:
+                    pkt = await asyncio.wait_for(proto._resp_queue.get(), timeout=0.05)
+                except asyncio.TimeoutError:
+                    continue
+
+            if not pkt:
+                continue
+
+            if len(pkt) >= 8 and pkt[0] == 0xFF and pkt[1] == 0xFF and pkt[2] == 0xFF:
+                pkt_no = (pkt[3] << 16) | (pkt[4] << 8) | pkt[5]
+                if pkt_no == 0xFFFFFF:
+                    self.log_msg.emit(f"📦 实时流结束帧，共 {len(raw_chunks)} 包", "info")
+                    break
+                audio = pkt[6: 6 + data_size]
+                raw_chunks[pkt_no] = audio
+                cnt = len(raw_chunks)
+                if cnt % 50 == 0:
+                    self.log_msg.emit(f"  📡 已收 {cnt} 包 ({cnt * data_size // 1024} KB)", "info")
+                self.ota_progress.emit(cnt, 0, f"实时流 {cnt} 包")
+                continue
+
+            elif len(pkt) >= 7 and pkt[0] == 0x5A and pkt[4] == 0x90:
+                packet_length = struct.unpack_from("<I", pkt[1:4] + b"\x00")[0]
+                min_length = 1 + data_size + 2
+                if packet_length < min_length or len(pkt) < (4 + packet_length):
+                    self.log_msg.emit(f"⚠️  0x90音频包长度异常: {packet_length}", "warn")
+                    continue
+                audio_data = pkt[5: 5 + data_size]
+                if len(audio_data) == data_size:
+                    pkt_no = pkt_counter
+                    pkt_counter += 1
+                    raw_chunks[pkt_no] = audio_data
+                    cnt = len(raw_chunks)
+                    if cnt % 50 == 0:
+                        total_bytes = sum(len(d) for d in raw_chunks.values())
+                        self.log_msg.emit(f"  📡 已收 {cnt} 包 (0x90格式, {total_bytes / 1024:.1f} KB)", "info")
+                    self.ota_progress.emit(cnt, 0, f"实时流 {cnt} 包")
+                continue
+
+            if len(pkt) >= 4 and pkt[4] == 0x90 and asr_state == 0:
+                asr_buf = pkt[4:]
+                asr_state = 1
+                continue
+            if asr_state == 1:
+                if len(pkt) < data_size:
+                    asr_buf += pkt[:-2] if len(pkt) >= 2 else pkt
+                    asr_state = 0
+                    try:
+                        text = asr_buf.decode("utf-8", errors="replace").strip("\x00").strip()
+                        if text:
+                            self.transcription_text.emit(text)
+                    except Exception:
+                        pass
+                    asr_buf = b""
+                else:
+                    asr_buf += pkt
+                continue
+
+        if raw_chunks:
+            audio_bytes = b"".join(raw_chunks[k] for k in sorted(raw_chunks))
+            save_dir = self._save_dir if hasattr(self, "_save_dir") else os.path.expanduser("~")
+            os.makedirs(save_dir, exist_ok=True)
+            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            ext = FILE_FORMAT.get(fmt_code, "opus").lower().replace("v1", "").replace("v2", "")
+            fname = f"realtime_{ts}.{ext}"
+            path = os.path.join(save_dir, fname)
+            with open(path, "wb") as f:
+                f.write(audio_bytes)
+            sz = len(audio_bytes) / 1024
+            self.log_msg.emit(f"💾 实时音频已保存: {fname} ({sz:.1f} KB, {len(raw_chunks)} 包)", "ok")
+            self.download_done.emit(path, sz)
+
+    async def _stop_realtime_stream(self):
+        self._streaming = False
+        if not self._client:
+            return
+        result = await self._client.stop_recording()
+        ok = result.get("ok", False)
+        self.log_msg.emit(f"{'✅' if ok else '❌'} 录音{'已停止' if ok else '停止失败'}", "ok" if ok else "err")
+        await self._client.set_realtime_asr(False)
+        self.log_msg.emit("✅ 实时转录已关闭", "ok")
+        self.recording_stopped.emit(ok)
+
+    # ── OTA ──────────────────────────────────────────────────
+    async def _query_fw_version(self):
+        if not self._client:
+            return
+        info = await self._client.query_firmware_version()
+        ver = info.get("versions", "") or "查询超时（设备不支持 0x88 命令）"
+        self.log_msg.emit(f"📟 固件版本: {ver}", "warn" if ver.startswith("查询超时") else "info")
+        self.transcription_status.emit({"_fw_version": ver})
+
+    async def _start_ota_bluetooth(self, firmware_path: str):
+        self.log_msg.emit("⚠️  当前固件版本不支持蓝牙OTA升级，请使用WiFi方式", "warn")
+        self.ota_completed.emit(False, "当前固件不支持蓝牙OTA，请使用WiFi升级")
+
+    async def _auto_connect_wifi(self, ssid: str, password: str):
+        try:
+            import pywifi
+            from pywifi import const
+
+            self.log_msg.emit("   🔄 初始化WiFi模块...", "info")
+            wifi = pywifi.PyWiFi()
+            ifaces = wifi.interfaces()
+            if not ifaces:
+                self.log_msg.emit("   ❌ 未检测到无线网卡", "err")
+                self.log_msg.emit("   💡 提示：请以管理员身份运行此程序", "warn")
+                self.wifi_connected.emit(False, "未检测到无线网卡")
+                return False
+            iface = ifaces[0]
+            self.log_msg.emit(f"   📡 使用网卡: {iface.name()}", "info")
+            iface.disconnect()
+            await asyncio.sleep(1)
+            profile = pywifi.Profile()
+            profile.ssid = ssid
+            profile.auth = const.AUTH_ALG_OPEN
+            profile.akm.append(const.AKM_TYPE_WPA2PSK)
+            profile.cipher = const.CIPHER_TYPE_CCMP
+            profile.key = password
+            iface.remove_all_network_profiles()
+            tmp_profile = iface.add_network_profile(profile)
+            iface.connect(tmp_profile)
+            connected = False
+            for i in range(30):
+                await asyncio.sleep(1)
+                if iface.status() == const.IFACE_CONNECTED:
+                    connected = True
+                    self.log_msg.emit("   ✅ WiFi连接成功！", "ok")
+                    break
+                if i % 5 == 0 and i > 0:
+                    self.log_msg.emit(f"   ⏳ 等待连接... ({i}s)", "info")
+            if not connected:
+                self.log_msg.emit("   ❌ WiFi连接超时", "err")
+                self.wifi_connected.emit(False, "连接超时")
+                return False
+            self.log_msg.emit("   ⏳ 等待设备分配IP...", "info")
+            await asyncio.sleep(2)
+            self.log_msg.emit("📡 步骤4/6: 获取FTP连接信息...", "info")
+            if self._client:
+                ftp_info = await self._client.get_wifi_info()
+                ftp_ip = ftp_info.get("ftp_ip", "--")
+                if ftp_ip and ftp_ip != "--":
+                    self.log_msg.emit(f"✅ FTP信息获取成功: {ftp_ip}", "ok")
+                    self.wifi_ftp_ready.emit(ftp_info)
+                else:
+                    self.log_msg.emit("❌ FTP信息获取失败，IP为空", "err")
+                    self.wifi_connected.emit(False, "FTP信息获取失败")
+            return True
+        except ImportError:
+            self.log_msg.emit("   ❌ 缺少pywifi库，请安装: pip install pywifi", "err")
+            self.wifi_connected.emit(False, "缺少pywifi库")
+            return False
+        except Exception as e:
+            self.log_msg.emit(f"   ❌ 自动连接失败: {e}", "err")
+            import traceback
+            self.log_msg.emit(f"   详细错误: {traceback.format_exc()}", "err")
+            self.wifi_connected.emit(False, str(e))
+            return False
+
+    async def _start_ota_wifi(self, firmware_path: str, ftp_info: dict):
+        import ftplib
+        import time
+
+        self.log_msg.emit(f"🔄 开始WiFi OTA: {os.path.basename(firmware_path)}", "info")
+        self.status_msg.emit("正在进行WiFi OTA升级...")
+
+        ssid = ftp_info.get("ssid", "")
+        wifi_password = ftp_info.get("wifi_password", "")
+
+        if not ssid or not wifi_password:
+            self.log_msg.emit("❌ WiFi信息不完整", "err")
+            self.ota_completed.emit(False, "WiFi信息不完整，请重新获取")
+            return
+
+        self.log_msg.emit(f"✅ 步骤1完成: 获取WiFi信息成功 (SSID: {ssid})", "ok")
+        self.log_msg.emit("📡 步骤2/9: 开启设备WiFi热点...", "info")
+        try:
+            if self._client:
+                wifi_result = await self._client.set_wifi(True)
+                if wifi_result:
+                    self.log_msg.emit("✅ 步骤2完成: WiFi热点已开启", "ok")
+                else:
+                    self.log_msg.emit("❌ WiFi热点开启失败", "err")
+                    self.ota_completed.emit(False, "WiFi热点开启失败")
+                    return
+            else:
+                self.log_msg.emit("⚠️ 设备未连接，跳过WiFi开启步骤", "warn")
+        except Exception as e:
+            self.log_msg.emit(f"❌ WiFi开启异常: {e}", "err")
+            self.ota_completed.emit(False, f"WiFi开启失败: {e}")
+            return
+
+        self.log_msg.emit("🔗 步骤3/9: 正在尝试自动连接WiFi热点...", "info")
+        self.status_msg.emit("正在自动连接WiFi...")
+        auto_connect_success = await self._auto_connect_wifi(ssid, wifi_password)
+
+        if not auto_connect_success:
+            self.log_msg.emit("⚠️  自动连接失败，请手动连接WiFi", "warn")
+            self.log_msg.emit(f"📱 请在系统WiFi设置中手动连接：\n   SSID: {ssid}\n   密码: {wifi_password}", "info")
+
+            from PyQt6.QtWidgets import QMessageBox
+            dialog_result = {"reply": None}
+
+            def show_dialog():
+                msg_box = QMessageBox()
+                msg_box.setIcon(QMessageBox.Icon.Information)
+                msg_box.setWindowTitle("WiFi连接确认")
+                msg_box.setText(
+                    f"请将电脑连接到以下WiFi热点：\n\n"
+                    f"SSID: {ssid}\n密码: {wifi_password}\n\n"
+                    f"连接完成后点击'确定'继续升级流程。"
+                )
+                msg_box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+                dialog_result["reply"] = msg_box.exec()
+
+            from PyQt6.QtCore import QTimer
+            QTimer.singleShot(0, show_dialog)
+            for _ in range(240):
+                if dialog_result.get("reply") is not None:
+                    break
+                await asyncio.sleep(0.5)
+            reply = dialog_result.get("reply", QMessageBox.StandardButton.Cancel)
+            if reply != QMessageBox.StandardButton.Ok:
+                self.log_msg.emit("❌ 用户取消了WiFi连接", "warn")
+                self.ota_completed.emit(False, "用户取消了WiFi连接")
+                return
+
+        self.log_msg.emit("✅ 步骤3完成: WiFi已连接", "ok")
+        self.log_msg.emit("📡 步骤4/9: 获取FTP相关信息...", "info")
+        try:
+            if not self._client:
+                self.log_msg.emit("❌ 设备未连接", "err")
+                self.ota_completed.emit(False, "设备连接已断开")
+                return
+
+            ftp_info_new = await self._client.get_wifi_info()
+            ftp_ip = ftp_info_new.get("ftp_ip", "")
+            ftp_port_str = ftp_info_new.get("ftp_port", "21")
+            try:
+                ftp_port = int(ftp_port_str) if ftp_port_str and ftp_port_str != "--" else 21
+            except (ValueError, TypeError):
+                ftp_port = 21
+            ftp_user = ftp_info_new.get("ftp_user", "")
+            ftp_pass = ftp_info_new.get("ftp_password", "")
+
+            if not ftp_ip or ftp_ip == "--" or not ftp_user or ftp_user == "--":
+                self.log_msg.emit(f"❌ FTP信息不完整: IP={ftp_ip}, User={ftp_user}", "err")
+                self.ota_completed.emit(False, "FTP信息不完整，请重试")
+                return
+
+            self.log_msg.emit(f"✅ 步骤4完成: FTP IP={ftp_ip}:{ftp_port}, User={ftp_user}", "ok")
+
+            # 步骤5-6: 连接FTP并上传
+            self.log_msg.emit("🔗 步骤5/9: 连接FTP服务器...", "info")
+            ftp = ftplib.FTP()
+            ftp.connect(ftp_ip, ftp_port, timeout=30)
+            ftp.login(ftp_user, ftp_pass)
+            self.log_msg.emit("✅ 步骤5完成: FTP连接成功", "ok")
+
+            self.log_msg.emit("📤 步骤6/9: 上传固件到设备...", "info")
+            with open(firmware_path, "rb") as f:
+                ftp.storbinary("STOR audio.bin", f)
+            self.log_msg.emit("✅ 步骤6完成: 固件已上传 (audio.bin)", "ok")
+            ftp.quit()
+
+            # 步骤7-8: 发出0x90升级指令
+            self.log_msg.emit("📡 步骤7-8/9: 发送升级指令...", "info")
+            file_size = os.path.getsize(firmware_path)
+            with open(firmware_path, "rb") as f:
+                fw_data = f.read()
+            file_crc = crc16(fw_data)
+
+            ota_params = (
+                bytes([0x10, 0x01])  # method=WiFi, mask=1
+                + struct.pack(">I", file_size)
+                + struct.pack(">H", file_crc)
+            )
+
+            if self._client:
+                r = await self._client.send_command(0x90, ota_params, timeout=15.0)
+                p = r.get("params", b"") if r else b""
+                ok = len(p) >= 1 and p[0] == 0x00
+                if ok:
+                    self.log_msg.emit("✅ 0x90 OTA启动命令成功！设备开始升级...", "ok")
+                    self.ota_completed.emit(True, "升级指令已发送，设备正在升级")
+                else:
+                    self.log_msg.emit(f"❌ 0x90 OTA启动失败: {p.hex() if p else 'None'}", "err")
+                    self.ota_completed.emit(False, "OTA启动命令失败")
+            else:
+                self.log_msg.emit("❌ 设备连接已断开", "err")
+                self.ota_completed.emit(False, "设备连接已断开")
+
+        except Exception as e:
+            self.log_msg.emit(f"❌ WiFi OTA失败: {e}", "err")
+            self.ota_completed.emit(False, f"WiFi OTA失败: {e}")
+
+    # ── WiFi FTP ─────────────────────────────────────────────────
+    async def _ftp_list_files(self, ftp_info: dict):
+        import ftplib
+        try:
+            ftp = ftplib.FTP()
+            ftp.connect(ftp_info["ftp_ip"], int(ftp_info.get("ftp_port", 21)), timeout=30)
+            ftp.login(ftp_info["ftp_user"], ftp_info.get("ftp_password", ""))
+            files = []
+            ftp.dir("-t", files.append)
+            ftp.quit()
+            parsed = self._parse_ftp_list(files)
+            self.ftp_file_list_ready.emit(parsed)
+            self.log_msg.emit(f"✅ FTP获取到 {len(parsed)} 个文件", "ok")
+        except Exception as e:
+            self.log_msg.emit(f"❌ FTP列出文件失败: {e}", "err")
+
+    async def _ftp_download_file(self, filename: str, ftp_info: dict, save_dir: str):
+        import ftplib
+        try:
+            ftp = ftplib.FTP()
+            ftp.connect(ftp_info["ftp_ip"], int(ftp_info.get("ftp_port", 21)), timeout=30)
+            ftp.login(ftp_info["ftp_user"], ftp_info.get("ftp_password", ""))
+            os.makedirs(save_dir, exist_ok=True)
+            path = os.path.join(save_dir, filename)
+            with open(path, "wb") as f:
+                ftp.retrbinary(f"RETR {filename}", f.write)
+            ftp.quit()
+            self.ftp_download_done.emit(path, filename)
+            self.log_msg.emit(f"✅ FTP下载成功: {filename}", "ok")
+        except Exception as e:
+            self.ftp_download_error.emit(str(e), filename)
+            self.log_msg.emit(f"❌ FTP下载失败 {filename}: {e}", "err")
+
+    async def _ftp_download_selected(self, files: list, ftp_info: dict, save_dir: str):
+        for f in files:
+            await self._ftp_download_file(f["name"], ftp_info, save_dir)
+
+    async def _ftp_delete_file(self, filename: str, ftp_info: dict):
+        import ftplib
+        try:
+            ftp = ftplib.FTP()
+            ftp.connect(ftp_info["ftp_ip"], int(ftp_info.get("ftp_port", 21)), timeout=30)
+            ftp.login(ftp_info["ftp_user"], ftp_info.get("ftp_password", ""))
+            ftp.delete(filename)
+            ftp.quit()
+            self.ftp_delete_done.emit(filename, True)
+            self.log_msg.emit(f"✅ FTP删除成功: {filename}", "ok")
+        except Exception as e:
+            self.ftp_delete_done.emit(filename, False)
+            self.log_msg.emit(f"❌ FTP删除失败 {filename}: {e}", "err")
+
+    async def _ftp_clear_all(self, ftp_info: dict):
+        import ftplib
+        try:
+            ftp = ftplib.FTP()
+            ftp.connect(ftp_info["ftp_ip"], int(ftp_info.get("ftp_port", 21)), timeout=30)
+            ftp.login(ftp_info["ftp_user"], ftp_info.get("ftp_password", ""))
+            for name in ftp.nlst():
+                try:
+                    ftp.delete(name)
+                except:
+                    pass
+            ftp.quit()
+            self.ftp_clear_done.emit(True)
+            self.log_msg.emit("✅ FTP已清空所有文件", "ok")
+        except Exception as e:
+            self.ftp_clear_done.emit(False)
+            self.log_msg.emit(f"❌ FTP清空失败: {e}", "err")
+
+    def _parse_ftp_list(self, raw: list) -> List[Dict]:
+        files = []
+        for line in raw:
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) < 9:
+                continue
+            try:
+                size = int(parts[4])
+                month = parts[5]
+                day = parts[6]
+                time_or_year = parts[7]
+                name = " ".join(parts[8:])
+                files.append({"name": name, "size": size})
+            except (ValueError, IndexError):
+                continue
+        return files
