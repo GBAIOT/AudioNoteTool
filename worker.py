@@ -2,8 +2,8 @@
 AI-PEN 录音笔蓝牙管理工具 - BLE Worker
 """
 
-import os, asyncio, datetime, struct
-from typing import Optional, List, Dict, Set
+import os, asyncio, datetime, struct, platform
+from typing import Optional, List, Dict, Set, Tuple
 
 from PyQt6.QtCore import QThread, pyqtSignal, QObject
 
@@ -537,67 +537,282 @@ class BleWorker(QObject):
         self.log_msg.emit("⚠️  当前固件版本不支持蓝牙OTA升级，请使用WiFi方式", "warn")
         self.ota_completed.emit(False, "当前固件不支持蓝牙OTA，请使用WiFi升级")
 
-    async def _auto_connect_wifi(self, ssid: str, password: str):
-        try:
-            import pywifi
-            from pywifi import const
+    async def _run_system_cmd(self, *args: str) -> Tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+        return proc.returncode or 0, stdout.decode(), stderr.decode()
 
-            self.log_msg.emit("   🔄 初始化WiFi模块...", "info")
-            wifi = pywifi.PyWiFi()
-            ifaces = wifi.interfaces()
-            if not ifaces:
-                self.log_msg.emit("   ❌ 未检测到无线网卡", "err")
-                self.log_msg.emit("   💡 提示：请以管理员身份运行此程序", "warn")
-                self.wifi_connected.emit(False, "未检测到无线网卡")
-                return False
-            iface = ifaces[0]
-            self.log_msg.emit(f"   📡 使用网卡: {iface.name()}", "info")
-            iface.disconnect()
-            await asyncio.sleep(1)
-            profile = pywifi.Profile()
-            profile.ssid = ssid
-            profile.auth = const.AUTH_ALG_OPEN
-            profile.akm.append(const.AKM_TYPE_WPA2PSK)
-            profile.cipher = const.CIPHER_TYPE_CCMP
-            profile.key = password
-            iface.remove_all_network_profiles()
-            tmp_profile = iface.add_network_profile(profile)
-            iface.connect(tmp_profile)
-            connected = False
-            for i in range(30):
-                await asyncio.sleep(1)
-                if iface.status() == const.IFACE_CONNECTED:
-                    connected = True
-                    self.log_msg.emit("   ✅ WiFi连接成功！", "ok")
-                    break
-                if i % 5 == 0 and i > 0:
-                    self.log_msg.emit(f"   ⏳ 等待连接... ({i}s)", "info")
-            if not connected:
-                self.log_msg.emit("   ❌ WiFi连接超时", "err")
-                self.wifi_connected.emit(False, "连接超时")
-                return False
-            self.log_msg.emit("   ⏳ 等待设备分配IP...", "info")
-            await asyncio.sleep(2)
-            self.log_msg.emit("📡 步骤4/6: 获取FTP连接信息...", "info")
-            if self._client:
-                ftp_info = await self._client.get_wifi_info()
-                ftp_ip = ftp_info.get("ftp_ip", "--")
-                if ftp_ip and ftp_ip != "--":
-                    self.log_msg.emit(f"✅ FTP信息获取成功: {ftp_ip}", "ok")
-                    self.wifi_ftp_ready.emit(ftp_info)
-                else:
-                    self.log_msg.emit("❌ FTP信息获取失败，IP为空", "err")
-                    self.wifi_connected.emit(False, "FTP信息获取失败")
+    async def _get_macos_wifi_interface(self) -> Optional[str]:
+        code, out, _ = await self._run_system_cmd("networksetup", "-listallhardwareports")
+        if code != 0:
+            return None
+        lines = out.splitlines()
+        for i, line in enumerate(lines):
+            port = line.strip()
+            if port in ("Hardware Port: Wi-Fi", "Hardware Port: AirPort"):
+                for next_line in lines[i + 1:i + 3]:
+                    if next_line.startswith("Device:"):
+                        return next_line.split(":", 1)[1].strip()
+        return "en0"
+
+    async def _get_macos_current_ssid(self, iface: str) -> Optional[str]:
+        code, out, _ = await self._run_system_cmd("networksetup", "-getairportnetwork", iface)
+        if code == 0 and out:
+            for prefix in (
+                "You are connected to Wi-Fi network: ",
+                "You are connected to Wi-fi network: ",
+                "Current Wi-Fi Network: ",
+                "You are connected to AirPort network: ",
+            ):
+                if prefix in out:
+                    return out.split(prefix, 1)[1].strip()
+            if ": " in out and "not associated" not in out.lower():
+                return out.rsplit(": ", 1)[-1].strip()
+
+        airport = (
+            "/System/Library/PrivateFrameworks/Apple80211.framework"
+            "/Versions/Current/Resources/airport"
+        )
+        if os.path.isfile(airport):
+            code, out, _ = await self._run_system_cmd(airport, "-I")
+            if code == 0:
+                for line in out.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("SSID:"):
+                        ssid = stripped.split(":", 1)[1].strip()
+                        if ssid:
+                            return ssid
+        return None
+
+    async def _is_macos_wifi_connected(self, iface: str, target_ssid: str) -> bool:
+        current = await self._get_macos_current_ssid(iface)
+        if current and current == target_ssid:
             return True
+        code, out, _ = await self._run_system_cmd("ipconfig", "getifaddr", iface)
+        if code == 0:
+            ip = out.strip()
+            if ip.startswith("192.168.") and (current is None or current == target_ssid):
+                return True
+        return False
+
+    async def _wait_wifi_connected(
+        self, ssid: str, is_connected, *, notify_failure: bool = True
+    ) -> bool:
+        for i in range(45):
+            await asyncio.sleep(1)
+            if await is_connected(ssid):
+                self.log_msg.emit("   ✅ WiFi连接成功！", "ok")
+                return True
+            if i > 0 and i % 5 == 0:
+                current = ""
+                if platform.system().lower() == "darwin":
+                    iface = await self._get_macos_wifi_interface()
+                    if iface:
+                        detected = await self._get_macos_current_ssid(iface)
+                        if detected:
+                            current = f"，当前: {detected}"
+                self.log_msg.emit(f"   ⏳ 等待连接... ({i}s{current})", "info")
+        self.log_msg.emit("   ❌ WiFi连接超时", "err")
+        if notify_failure:
+            self.wifi_connected.emit(False, "连接超时")
+        return False
+
+    async def _fetch_wifi_ftp_info(self, *, notify_failure: bool = True) -> bool:
+        self.log_msg.emit("   ⏳ 等待设备分配IP...", "info")
+        await asyncio.sleep(2)
+        self.log_msg.emit("📡 步骤4/6: 获取FTP连接信息...", "info")
+        if not self._client:
+            return True
+        ftp_info = await self._client.get_wifi_info()
+        ftp_ip = ftp_info.get("ftp_ip", "--")
+        if ftp_ip and ftp_ip != "--":
+            self.log_msg.emit(f"✅ FTP信息获取成功: {ftp_ip}", "ok")
+            self.wifi_ftp_ready.emit(ftp_info)
+            return True
+        self.log_msg.emit("❌ FTP信息获取失败，IP为空", "err")
+        if notify_failure:
+            self.wifi_connected.emit(False, "FTP信息获取失败")
+        return False
+
+    async def _auto_connect_wifi_macos(
+        self, ssid: str, password: str, *, notify_failure: bool = True
+    ) -> bool:
+        self.log_msg.emit("   🔄 初始化WiFi模块 (macOS)...", "info")
+        iface = await self._get_macos_wifi_interface()
+        if not iface:
+            self.log_msg.emit("   ❌ 未检测到无线网卡", "err")
+            if notify_failure:
+                self.wifi_connected.emit(False, "未检测到无线网卡")
+            return False
+        self.log_msg.emit(f"   📡 使用网卡: {iface}", "info")
+
+        code, out, err = await self._run_system_cmd(
+            "networksetup", "-setairportnetwork", iface, ssid, password
+        )
+        if code != 0:
+            msg = (err or out or "连接失败").strip()
+            self.log_msg.emit(f"   ❌ WiFi连接命令失败: {msg}", "err")
+            if notify_failure:
+                self.wifi_connected.emit(False, msg)
+            return False
+
+        async def is_connected(target_ssid: str) -> bool:
+            return await self._is_macos_wifi_connected(iface, target_ssid)
+
+        if not await self._wait_wifi_connected(ssid, is_connected, notify_failure=notify_failure):
+            return False
+        return await self._fetch_wifi_ftp_info(notify_failure=notify_failure)
+
+    async def _wait_manual_wifi_macos(self, ssid: str, password: str) -> bool:
+        iface = await self._get_macos_wifi_interface() or "en0"
+        self.log_msg.emit("⚠️  自动连接失败，请手动连接WiFi", "warn")
+        self.log_msg.emit(
+            f"📱 请在系统WiFi设置中手动连接：\n   SSID: {ssid}\n   密码: {password}",
+            "info",
+        )
+        self.log_msg.emit("   💡 连接成功后程序将自动检测并继续，也可点击弹窗「确定」", "info")
+
+        from PyQt6.QtWidgets import QMessageBox
+        from PyQt6.QtCore import QTimer
+
+        dialog_result = {"reply": None}
+
+        def show_dialog():
+            msg_box = QMessageBox()
+            msg_box.setIcon(QMessageBox.Icon.Information)
+            msg_box.setWindowTitle("WiFi连接确认")
+            msg_box.setText(
+                f"请将电脑连接到以下WiFi热点：\n\n"
+                f"SSID: {ssid}\n密码: {password}\n\n"
+                f"连接完成后程序会自动检测；也可点击「确定」继续升级。"
+            )
+            msg_box.setStandardButtons(
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel
+            )
+            dialog_result["reply"] = msg_box.exec()
+
+        QTimer.singleShot(0, show_dialog)
+
+        for i in range(600):
+            if await self._is_macos_wifi_connected(iface, ssid):
+                self.log_msg.emit("   ✅ 检测到WiFi已连接！", "ok")
+                return True
+
+            reply = dialog_result.get("reply")
+            if reply == QMessageBox.StandardButton.Ok:
+                if await self._is_macos_wifi_connected(iface, ssid):
+                    self.log_msg.emit("   ✅ 用户确认，WiFi已连接", "ok")
+                    return True
+                self.log_msg.emit("   ⚠️ 尚未检测到WiFi连接，继续等待...", "warn")
+                dialog_result["reply"] = None
+                QTimer.singleShot(0, show_dialog)
+            elif reply == QMessageBox.StandardButton.Cancel:
+                self.log_msg.emit("❌ 用户取消了WiFi连接", "warn")
+                return False
+
+            if i > 0 and i % 10 == 0:
+                detected = await self._get_macos_current_ssid(iface)
+                hint = f"，当前: {detected}" if detected else ""
+                self.log_msg.emit(f"   ⏳ 等待手动连接WiFi... ({i // 2}s{hint})", "info")
+            await asyncio.sleep(0.5)
+
+        self.log_msg.emit("❌ 等待WiFi连接超时（5分钟）", "err")
+        return False
+
+    async def _wait_manual_wifi_pywifi(self, ssid: str, password: str) -> bool:
+        self.log_msg.emit("⚠️  自动连接失败，请手动连接WiFi", "warn")
+        self.log_msg.emit(
+            f"📱 请在系统WiFi设置中手动连接：\n   SSID: {ssid}\n   密码: {password}",
+            "info",
+        )
+
+        from PyQt6.QtWidgets import QMessageBox
+        from PyQt6.QtCore import QTimer
+
+        dialog_result = {"reply": None}
+
+        def show_dialog():
+            msg_box = QMessageBox()
+            msg_box.setIcon(QMessageBox.Icon.Information)
+            msg_box.setWindowTitle("WiFi连接确认")
+            msg_box.setText(
+                f"请将电脑连接到以下WiFi热点：\n\n"
+                f"SSID: {ssid}\n密码: {password}\n\n"
+                f"连接完成后点击「确定」继续升级流程。"
+            )
+            msg_box.setStandardButtons(
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel
+            )
+            dialog_result["reply"] = msg_box.exec()
+
+        QTimer.singleShot(0, show_dialog)
+        for _ in range(600):
+            if dialog_result.get("reply") is not None:
+                break
+            await asyncio.sleep(0.5)
+
+        reply = dialog_result.get("reply", QMessageBox.StandardButton.Cancel)
+        if reply != QMessageBox.StandardButton.Ok:
+            self.log_msg.emit("❌ 用户取消了WiFi连接", "warn")
+            return False
+        return True
+
+    async def _auto_connect_wifi_pywifi(
+        self, ssid: str, password: str, *, notify_failure: bool = True
+    ) -> bool:
+        import pywifi
+        from pywifi import const
+
+        self.log_msg.emit("   🔄 初始化WiFi模块...", "info")
+        wifi = pywifi.PyWiFi()
+        ifaces = wifi.interfaces()
+        if not ifaces:
+            self.log_msg.emit("   ❌ 未检测到无线网卡", "err")
+            self.log_msg.emit("   💡 提示：请以管理员身份运行此程序", "warn")
+            if notify_failure:
+                self.wifi_connected.emit(False, "未检测到无线网卡")
+            return False
+        iface = ifaces[0]
+        self.log_msg.emit(f"   📡 使用网卡: {iface.name()}", "info")
+        iface.disconnect()
+        await asyncio.sleep(1)
+        profile = pywifi.Profile()
+        profile.ssid = ssid
+        profile.auth = const.AUTH_ALG_OPEN
+        profile.akm.append(const.AKM_TYPE_WPA2PSK)
+        profile.cipher = const.CIPHER_TYPE_CCMP
+        profile.key = password
+        iface.remove_all_network_profiles()
+        tmp_profile = iface.add_network_profile(profile)
+        iface.connect(tmp_profile)
+
+        async def is_connected(_target_ssid: str) -> bool:
+            return iface.status() == const.IFACE_CONNECTED
+
+        if not await self._wait_wifi_connected(ssid, is_connected, notify_failure=notify_failure):
+            return False
+        return await self._fetch_wifi_ftp_info(notify_failure=notify_failure)
+
+    async def _auto_connect_wifi(self, ssid: str, password: str, *, notify_failure: bool = True):
+        try:
+            if platform.system().lower() == "darwin":
+                return await self._auto_connect_wifi_macos(ssid, password, notify_failure=notify_failure)
+            return await self._auto_connect_wifi_pywifi(ssid, password, notify_failure=notify_failure)
         except ImportError:
             self.log_msg.emit("   ❌ 缺少pywifi库，请安装: pip install pywifi", "err")
-            self.wifi_connected.emit(False, "缺少pywifi库")
+            if notify_failure:
+                self.wifi_connected.emit(False, "缺少pywifi库")
             return False
         except Exception as e:
             self.log_msg.emit(f"   ❌ 自动连接失败: {e}", "err")
             import traceback
             self.log_msg.emit(f"   详细错误: {traceback.format_exc()}", "err")
-            self.wifi_connected.emit(False, str(e))
+            if notify_failure:
+                self.wifi_connected.emit(False, str(e))
             return False
 
     async def _start_ota_wifi(self, firmware_path: str, ftp_info: dict):
@@ -635,36 +850,14 @@ class BleWorker(QObject):
 
         self.log_msg.emit("🔗 步骤3/9: 正在尝试自动连接WiFi热点...", "info")
         self.status_msg.emit("正在自动连接WiFi...")
-        auto_connect_success = await self._auto_connect_wifi(ssid, wifi_password)
+        auto_connect_success = await self._auto_connect_wifi(ssid, wifi_password, notify_failure=False)
 
         if not auto_connect_success:
-            self.log_msg.emit("⚠️  自动连接失败，请手动连接WiFi", "warn")
-            self.log_msg.emit(f"📱 请在系统WiFi设置中手动连接：\n   SSID: {ssid}\n   密码: {wifi_password}", "info")
-
-            from PyQt6.QtWidgets import QMessageBox
-            dialog_result = {"reply": None}
-
-            def show_dialog():
-                msg_box = QMessageBox()
-                msg_box.setIcon(QMessageBox.Icon.Information)
-                msg_box.setWindowTitle("WiFi连接确认")
-                msg_box.setText(
-                    f"请将电脑连接到以下WiFi热点：\n\n"
-                    f"SSID: {ssid}\n密码: {wifi_password}\n\n"
-                    f"连接完成后点击'确定'继续升级流程。"
-                )
-                msg_box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
-                dialog_result["reply"] = msg_box.exec()
-
-            from PyQt6.QtCore import QTimer
-            QTimer.singleShot(0, show_dialog)
-            for _ in range(240):
-                if dialog_result.get("reply") is not None:
-                    break
-                await asyncio.sleep(0.5)
-            reply = dialog_result.get("reply", QMessageBox.StandardButton.Cancel)
-            if reply != QMessageBox.StandardButton.Ok:
-                self.log_msg.emit("❌ 用户取消了WiFi连接", "warn")
+            if platform.system().lower() == "darwin":
+                manual_ok = await self._wait_manual_wifi_macos(ssid, wifi_password)
+            else:
+                manual_ok = await self._wait_manual_wifi_pywifi(ssid, wifi_password)
+            if not manual_ok:
                 self.ota_completed.emit(False, "用户取消了WiFi连接")
                 return
 
