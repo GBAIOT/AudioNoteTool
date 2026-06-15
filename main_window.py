@@ -682,6 +682,7 @@ class MainWindow(QMainWindow):
         self.worker.ota_completed.connect(self._on_ota_completed)
         self.worker.log_msg.connect(self._append_log)
         self.worker.status_msg.connect(self.status_bar.showMessage)
+        self.worker.wifi_dialog_requested.connect(self._on_wifi_dialog_requested)
         self.btn_scan.clicked.connect(self._do_scan)
         self.btn_stop.clicked.connect(self._do_stop_scan)
         self.btn_connect.clicked.connect(self._do_connect)
@@ -1097,6 +1098,18 @@ class MainWindow(QMainWindow):
             self._append_log("💡 请尝试手动连接WiFi热点后重试", "warn")
             self._wifi_info_fetching = False
             QMessageBox.warning(self, "WiFi连接失败", f"自动连接WiFi失败：{message}\n\n请手动连接到设备的WiFi热点后重试。")
+
+    def _on_wifi_dialog_requested(self, title: str, text: str):
+        """Show WiFi connection dialog on main thread (thread-safe)."""
+        msg_box = QMessageBox(self)
+        msg_box.setIcon(QMessageBox.Icon.Information)
+        msg_box.setWindowTitle(title)
+        msg_box.setText(text)
+        msg_box.setStandardButtons(
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel
+        )
+        reply = msg_box.exec()
+        self.worker.submit(self.worker._set_dialog_result(reply))
 
     def _on_wifi_ftp_ready(self, ftp_info: dict):
         ftp_ip = ftp_info.get("ftp_ip", "--")

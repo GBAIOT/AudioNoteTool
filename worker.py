@@ -6,6 +6,7 @@ import os, asyncio, datetime, struct, platform
 from typing import Optional, List, Dict, Set, Tuple
 
 from PyQt6.QtCore import QThread, pyqtSignal, QObject
+from PyQt6.QtWidgets import QMessageBox
 
 from bleak import BleakScanner
 
@@ -64,6 +65,7 @@ class BleWorker(QObject):
     ota_completed = pyqtSignal(bool, str)
     log_msg = pyqtSignal(str, str)
     status_msg = pyqtSignal(str)
+    wifi_dialog_requested = pyqtSignal(str, str)  # title, text — shown on main thread
 
     def __init__(self):
         super().__init__()
@@ -73,6 +75,8 @@ class BleWorker(QObject):
         self._streaming = False
         self._save_dir: str = os.path.expanduser("~")
         self._current_device = None
+        self._dialog_event: Optional[asyncio.Event] = None
+        self._dialog_result: int = 0
 
     def set_loop(self, loop: asyncio.AbstractEventLoop):
         self.loop = loop
@@ -80,6 +84,12 @@ class BleWorker(QObject):
     def submit(self, coro):
         if self.loop and self.loop.is_running():
             asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+    async def _set_dialog_result(self, result: int):
+        """Called from main thread via submit() after user closes dialog."""
+        self._dialog_result = result
+        if self._dialog_event and not self._dialog_event.is_set():
+            self._dialog_event.set()
 
     # ── 公开 API ──────────────────────────────────────
     def start_scan(self, duration: float = 8.0, name_filter: str = "", show_all: bool = False):
@@ -592,15 +602,12 @@ class BleWorker(QObject):
         current = await self._get_macos_current_ssid(iface)
         if current and current == target_ssid:
             return True
-        code, out, _ = await self._run_system_cmd("ipconfig", "getifaddr", iface)
-        if code == 0:
-            ip = out.strip()
-            if ip.startswith("192.168.") and (current is None or current == target_ssid):
-                return True
         return False
 
     async def _wait_wifi_connected(
-        self, ssid: str, is_connected, *, notify_failure: bool = True
+        self, ssid: str, is_connected, *,
+        notify_failure: bool = True,
+        status_cb=None,
     ) -> bool:
         for i in range(45):
             await asyncio.sleep(1)
@@ -608,14 +615,12 @@ class BleWorker(QObject):
                 self.log_msg.emit("   ✅ WiFi连接成功！", "ok")
                 return True
             if i > 0 and i % 5 == 0:
-                current = ""
-                if platform.system().lower() == "darwin":
-                    iface = await self._get_macos_wifi_interface()
-                    if iface:
-                        detected = await self._get_macos_current_ssid(iface)
-                        if detected:
-                            current = f"，当前: {detected}"
-                self.log_msg.emit(f"   ⏳ 等待连接... ({i}s{current})", "info")
+                extra = ""
+                if status_cb:
+                    detected = await status_cb()
+                    if detected:
+                        extra = f"，当前: {detected}"
+                self.log_msg.emit(f"   ⏳ 等待连接... ({i}s{extra})", "info")
         self.log_msg.emit("   ❌ WiFi连接超时", "err")
         if notify_failure:
             self.wifi_connected.emit(False, "连接超时")
@@ -663,7 +668,14 @@ class BleWorker(QObject):
         async def is_connected(target_ssid: str) -> bool:
             return await self._is_macos_wifi_connected(iface, target_ssid)
 
-        if not await self._wait_wifi_connected(ssid, is_connected, notify_failure=notify_failure):
+        async def status_cb():
+            return await self._get_macos_current_ssid(iface)
+
+        if not await self._wait_wifi_connected(
+            ssid, is_connected,
+            notify_failure=notify_failure,
+            status_cb=status_cb,
+        ):
             return False
         return await self._fetch_wifi_ftp_info(notify_failure=notify_failure)
 
@@ -676,43 +688,34 @@ class BleWorker(QObject):
         )
         self.log_msg.emit("   💡 连接成功后程序将自动检测并继续，也可点击弹窗「确定」", "info")
 
-        from PyQt6.QtWidgets import QMessageBox
-        from PyQt6.QtCore import QTimer
-
-        dialog_result = {"reply": None}
-
-        def show_dialog():
-            msg_box = QMessageBox()
-            msg_box.setIcon(QMessageBox.Icon.Information)
-            msg_box.setWindowTitle("WiFi连接确认")
-            msg_box.setText(
-                f"请将电脑连接到以下WiFi热点：\n\n"
-                f"SSID: {ssid}\n密码: {password}\n\n"
-                f"连接完成后程序会自动检测；也可点击「确定」继续升级。"
-            )
-            msg_box.setStandardButtons(
-                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel
-            )
-            dialog_result["reply"] = msg_box.exec()
-
-        QTimer.singleShot(0, show_dialog)
+        text = (
+            f"请将电脑连接到以下WiFi热点：\n\n"
+            f"SSID: {ssid}\n密码: {password}\n\n"
+            f"连接完成后程序会自动检测；也可点击「确定」继续升级。"
+        )
+        self._dialog_event = asyncio.Event()
+        self._dialog_result = 0
+        self.wifi_dialog_requested.emit("WiFi连接确认", text)
 
         for i in range(600):
             if await self._is_macos_wifi_connected(iface, ssid):
                 self.log_msg.emit("   ✅ 检测到WiFi已连接！", "ok")
                 return True
 
-            reply = dialog_result.get("reply")
-            if reply == QMessageBox.StandardButton.Ok:
-                if await self._is_macos_wifi_connected(iface, ssid):
-                    self.log_msg.emit("   ✅ 用户确认，WiFi已连接", "ok")
-                    return True
-                self.log_msg.emit("   ⚠️ 尚未检测到WiFi连接，继续等待...", "warn")
-                dialog_result["reply"] = None
-                QTimer.singleShot(0, show_dialog)
-            elif reply == QMessageBox.StandardButton.Cancel:
-                self.log_msg.emit("❌ 用户取消了WiFi连接", "warn")
-                return False
+            if self._dialog_event.is_set():
+                reply = self._dialog_result
+                if reply == QMessageBox.StandardButton.Ok:
+                    if await self._is_macos_wifi_connected(iface, ssid):
+                        self.log_msg.emit("   ✅ 用户确认，WiFi已连接", "ok")
+                        return True
+                    self.log_msg.emit("   ⚠️ 尚未检测到WiFi连接，继续等待...", "warn")
+                    # 重新显示对话框
+                    self._dialog_event.clear()
+                    self._dialog_result = 0
+                    self.wifi_dialog_requested.emit("WiFi连接确认", text)
+                elif reply == QMessageBox.StandardButton.Cancel:
+                    self.log_msg.emit("❌ 用户取消了WiFi连接", "warn")
+                    return False
 
             if i > 0 and i % 10 == 0:
                 detected = await self._get_macos_current_ssid(iface)
@@ -724,41 +727,56 @@ class BleWorker(QObject):
         return False
 
     async def _wait_manual_wifi_pywifi(self, ssid: str, password: str) -> bool:
+        import pywifi
+        from pywifi import const
+
         self.log_msg.emit("⚠️  自动连接失败，请手动连接WiFi", "warn")
         self.log_msg.emit(
             f"📱 请在系统WiFi设置中手动连接：\n   SSID: {ssid}\n   密码: {password}",
             "info",
         )
 
-        from PyQt6.QtWidgets import QMessageBox
-        from PyQt6.QtCore import QTimer
+        text = (
+            f"请将电脑连接到以下WiFi热点：\n\n"
+            f"SSID: {ssid}\n密码: {password}\n\n"
+            f"连接完成后点击「确定」继续升级流程。"
+        )
+        self._dialog_event = asyncio.Event()
+        self._dialog_result = 0
+        self.wifi_dialog_requested.emit("WiFi连接确认", text)
 
-        dialog_result = {"reply": None}
+        # 获取网卡接口用于自动检测
+        wifi = pywifi.PyWiFi()
+        ifaces = wifi.interfaces()
+        iface = ifaces[0] if ifaces else None
 
-        def show_dialog():
-            msg_box = QMessageBox()
-            msg_box.setIcon(QMessageBox.Icon.Information)
-            msg_box.setWindowTitle("WiFi连接确认")
-            msg_box.setText(
-                f"请将电脑连接到以下WiFi热点：\n\n"
-                f"SSID: {ssid}\n密码: {password}\n\n"
-                f"连接完成后点击「确定」继续升级流程。"
-            )
-            msg_box.setStandardButtons(
-                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel
-            )
-            dialog_result["reply"] = msg_box.exec()
-
-        QTimer.singleShot(0, show_dialog)
         for _ in range(600):
-            if dialog_result.get("reply") is not None:
+            # 用户手动连接后自动检测
+            if iface and iface.status() == const.IFACE_CONNECTED:
+                self.log_msg.emit("   ✅ 检测到WiFi已连接！", "ok")
+                return True
+            # 对话框已返回结果
+            if self._dialog_event.is_set():
                 break
             await asyncio.sleep(0.5)
 
-        reply = dialog_result.get("reply", QMessageBox.StandardButton.Cancel)
+        reply = self._dialog_result if self._dialog_event.is_set() else 0
         if reply != QMessageBox.StandardButton.Ok:
+            # 再次确认：可能点击 Cancel 时 WiFi 实际上已连上
+            if iface and iface.status() == const.IFACE_CONNECTED:
+                self.log_msg.emit("   ✅ 检测到WiFi已连接！", "ok")
+                return True
             self.log_msg.emit("❌ 用户取消了WiFi连接", "warn")
             return False
+
+        # 用户点击确定，验证连接状态
+        for _ in range(20):
+            if iface and iface.status() == const.IFACE_CONNECTED:
+                self.log_msg.emit("   ✅ WiFi已连接", "ok")
+                return True
+            await asyncio.sleep(0.5)
+
+        self.log_msg.emit("   ⚠️ 未检测到WiFi连接，继续升级流程...", "warn")
         return True
 
     async def _auto_connect_wifi_pywifi(
