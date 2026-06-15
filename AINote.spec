@@ -2,11 +2,10 @@
 """
 AI-PEN BLE Manager — PyInstaller 打包脚本
 用法:
-    pyinstaller tools/AINote/AINote.spec
+    pyinstaller AINote.spec
 
 生成单文件可执行文件 (dist/AINote).
 """
-
 import os
 import sys
 from pathlib import Path
@@ -14,23 +13,24 @@ from pathlib import Path
 block_cipher = None
 
 # SPECPATH 由 PyInstaller 自动注入，指向 spec 文件所在目录
-ROOT = Path(SPECPATH).resolve().parent.parent
+# spec 在项目根目录，所以 ROOT 即 SPECPATH 的父目录
+ROOT = Path(SPECPATH).resolve().parent
 
 a = Analysis(
-    [str(ROOT / "tools" / "AINote" / "run_ainote.py")],
+    [str(ROOT / "run_ainote.py")],
     pathex=[str(ROOT)],
     binaries=[],
     datas=[],
     hiddenimports=[
-        "tools.AINote",
-        "tools.AINote.constants",
-        "tools.AINote.styles",
-        "tools.AINote.utils",
-        "tools.AINote.protocol",
-        "tools.AINote.worker",
-        "tools.AINote.dialogs",
-        "tools.AINote.mcu_ota",
-        "tools.AINote.main_window",
+        "AudioNote_Tool",
+        "AudioNote_Tool.constants",
+        "AudioNote_Tool.styles",
+        "AudioNote_Tool.utils",
+        "AudioNote_Tool.protocol",
+        "AudioNote_Tool.worker",
+        "AudioNote_Tool.dialogs",
+        "AudioNote_Tool.mcu_ota",
+        "AudioNote_Tool.main_window",
     ],
     hookspath=[],
     hooksconfig={},
