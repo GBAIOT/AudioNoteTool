@@ -3,7 +3,7 @@ AI-PEN 录音笔蓝牙管理工具 - BLE 协议实现
 """
 
 import os, sys, struct, time, datetime, asyncio
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Tuple, Callable
 
 from bleak import BleakClient
 from bleak.backends.characteristic import BleakGATTCharacteristic
@@ -46,11 +46,22 @@ class AIPenProtocol:
         # 应答队列
         self._resp_queue: asyncio.Queue = asyncio.Queue()  # FFF2 + FFE2 控制应答
         self._stream_queue: asyncio.Queue = asyncio.Queue()  # FFE2 音频数据包
+        # FFF2 通知分发器：各模块通过 register/unregister 订阅应答数据
+        self._response_handlers: Dict[str, Callable[[bytes], None]] = {}
 
         self._connected = False
 
     def _log(self, msg: str, level: str = "info"):
         self.worker.log_msg.emit(msg, level)
+
+    # ─── FFF2 通知分发器 ──────────────────────────────────────
+    def register_response_handler(self, name: str, callback: Callable[[bytes], None]):
+        """注册一个 FFF2 应答 handler，name 用于后续注销。"""
+        self._response_handlers[name] = callback
+
+    def unregister_response_handler(self, name: str):
+        """注销指定名称的 FFF2 应答 handler。"""
+        self._response_handlers.pop(name, None)
 
     # ─── 连接 ────────────────────────────────────────────────
     async def connect(self, device) -> bool:
@@ -233,10 +244,16 @@ class AIPenProtocol:
 
     # ─── 通知回调 ─────────────────────────────────────────────
     def _on_response(self, _, data: bytearray):
-        """FFF2（及其他控制特征）应答 → _resp_queue"""
+        """FFF2（及其他控制特征）应答 → _resp_queue + 分发至所有注册 handler"""
         raw = bytes(data)
         self._log(f"← RX FFF2 [{len(raw)}B] {raw.hex().upper()}", "rx")
         self._resp_queue.put_nowait(raw)
+        # 分发至已注册的响应 handler（如 mcu_ota）
+        for handler in list(self._response_handlers.values()):
+            try:
+                handler(raw)
+            except Exception:
+                pass  # 单个 handler 异常不影响其他 handler 和主流程
 
     def _on_ffe2(self, _, data: bytearray):
         """

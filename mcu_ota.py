@@ -90,15 +90,21 @@ class McuOtaThread(QThread):
         self._log("info", f"[MCU OTA] 大小={fw_size} B，CRC16=0x{fw_crc:04X}")
 
         WRITE_UUID  = UUID_FFF1
-        NOTIFY_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"
 
         _notify_event = asyncio.Event()
         _last_notify  = bytearray()
 
-        def _on_notify(_, data: bytearray):
-            nonlocal _last_notify
-            _last_notify = data
-            _notify_event.set()
+        # 通过 protocol.py 的 FFF2 通知分发器订阅应答数据。
+        # handler _on_ota_notify 在 _on_response 所在线程（主线程 BLE 事件循环）
+        # 执行，因此需要通过 call_soon_threadsafe 将事件信号跨线程投递到 OTA 线程。
+        _ota_loop = asyncio.get_running_loop()
+
+        def _on_ota_notify(raw: bytes):
+            _last_notify[:] = raw
+            _ota_loop.call_soon_threadsafe(_notify_event.set)
+
+        proto.register_response_handler("mcu_ota", _on_ota_notify)
+        self._log("info", "[MCU OTA] 已注册 FFF2 应答 handler")
 
         async def _wait_resp(timeout=6.0) -> bytes:
             _notify_event.clear()
@@ -108,17 +114,6 @@ class McuOtaThread(QThread):
                 self._log("warn", "[MCU OTA] 等待应答超时")
                 return b""
             return bytes(_last_notify)
-
-        try:
-            # macOS 不允许对同一 characteristic 重复 start_notify。
-            # 先停止 protocol.py 已注册的回调，再注册 OTA 自己的。
-            await client.stop_notify(NOTIFY_UUID)
-            self._log("info", "[MCU OTA] 已停止旧 FFF2 通知")
-        except Exception:
-            pass  # 可能尚未注册 notify
-
-        await client.start_notify(NOTIFY_UUID, _on_notify)
-        self._log("info", "[MCU OTA] FFF2 通知回调已切换为 OTA 模式")
 
         async def _write(frame: bytes):
             await client.write_gatt_char(WRITE_UUID, frame, response=not without_resp)
@@ -228,14 +223,19 @@ class McuOtaThread(QThread):
             self.finished.emit(True, "MCU 固件升级成功，设备正在重启")
 
         finally:
-            # 恢复原始 FFF2 通知回调（若设备仍连接）
             if proto:
-                try:
-                    await client.stop_notify(NOTIFY_UUID)
-                    await client.start_notify(NOTIFY_UUID, proto._on_response)
-                    self._log("info", "[MCU OTA] FFF2 通知回调已恢复")
-                except Exception:
-                    pass  # 设备可能已断开
+                proto.unregister_response_handler("mcu_ota")
+                # 排空 OTA 期间积累的残留应答，避免污染后续协议命令
+                drained = 0
+                while not proto._resp_queue.empty():
+                    try:
+                        proto._resp_queue.get_nowait()
+                        drained += 1
+                    except asyncio.QueueEmpty:
+                        break
+                if drained:
+                    self._log("info", f"[MCU OTA] 已排空 {drained} 条残留应答")
+                self._log("info", "[MCU OTA] FFF2 应答 handler 已注销")
 
     def _log(self, level: str, msg: str):
         self.log_msg.emit(msg, level)
