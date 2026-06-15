@@ -110,115 +110,132 @@ class McuOtaThread(QThread):
             return bytes(_last_notify)
 
         try:
-            await client.start_notify(NOTIFY_UUID, _on_notify)
-        except Exception as e:
-            self._log("warn", f"[MCU OTA] 启动通知失败（{e}），继续尝试...")
+            # macOS 不允许对同一 characteristic 重复 start_notify。
+            # 先停止 protocol.py 已注册的回调，再注册 OTA 自己的。
+            await client.stop_notify(NOTIFY_UUID)
+            self._log("info", "[MCU OTA] 已停止旧 FFF2 通知")
+        except Exception:
+            pass  # 可能尚未注册 notify
+
+        await client.start_notify(NOTIFY_UUID, _on_notify)
+        self._log("info", "[MCU OTA] FFF2 通知回调已切换为 OTA 模式")
 
         async def _write(frame: bytes):
             await client.write_gatt_char(WRITE_UUID, frame, response=not without_resp)
 
-        # ① 查询固件版本
-        if self._abort:
-            self._finish_abort()
-            return
-        self.phase_changed.emit(0)
-        self.progress.emit(2, "① 查询设备固件版本...")
-        self._log("tx", "[MCU OTA] → 0x88 查询版本")
-        frame_88 = _mcu_build_frame(0x88, bytes([0x00]))
-        await _write(frame_88)
-        resp = await _wait_resp(6.0)
-        if resp:
-            self._log("rx", f"[MCU OTA] ← 0x88 应答: {resp.hex().upper()}")
-
-        # ② 文件头包
-        if self._abort:
-            self._finish_abort()
-            return
-        self.phase_changed.emit(1)
-        self.progress.emit(5, "② 发送文件头包...")
-        params_hdr = bytes([2]) + struct.pack("<I", fw_size)
-        frame_hdr  = _mcu_build_frame(0x89, params_hdr)
-        self._log("tx", f"[MCU OTA] → 0x89 文件头包 (type=2, size={fw_size})")
-        await _write(frame_hdr)
-        resp = await _wait_resp(6.0)
-        if resp:
-            self._log("rx", f"[MCU OTA] ← 0x89 文件头应答: {resp.hex().upper()}")
-            if len(resp) >= 7 and resp[6] != 0:
-                self.finished.emit(False, f"文件头包被拒绝（错误码={resp[6]}）")
-                return
-        else:
-            self._log("warn", "[MCU OTA] 文件头包无应答，继续...")
-
-        # ③ 数据包
-        if self._abort:
-            self._finish_abort()
-            return
-        self.phase_changed.emit(2)
-        total_pkts = (fw_size + _MCU_PACKET_SIZE - 1) // _MCU_PACKET_SIZE
-        self._log("info", f"[MCU OTA] 共 {total_pkts} 个数据包（{_MCU_PACKET_SIZE} B/包）")
-
-        for idx in range(total_pkts):
+        try:
+            # ① 查询固件版本
             if self._abort:
                 self._finish_abort()
                 return
-            chunk = fw_data[idx * _MCU_PACKET_SIZE:(idx + 1) * _MCU_PACKET_SIZE]
-            padded = chunk.ljust(_MCU_PACKET_SIZE, b"\x00")
-            params_pkt = struct.pack("<H", idx) + padded
-            frame_pkt  = _mcu_build_frame(0x89, params_pkt)
-            await _write(frame_pkt)
-            resp = await _wait_resp(5.0)
-            if not resp:
-                self.finished.emit(False, f"数据包 #{idx} 无应答（超时）")
+            self.phase_changed.emit(0)
+            self.progress.emit(2, "① 查询设备固件版本...")
+            self._log("tx", "[MCU OTA] → 0x88 查询版本")
+            frame_88 = _mcu_build_frame(0x88, bytes([0x00]))
+            await _write(frame_88)
+            resp = await _wait_resp(6.0)
+            if resp:
+                self._log("rx", f"[MCU OTA] ← 0x88 应答: {resp.hex().upper()}")
+
+            # ② 文件头包
+            if self._abort:
+                self._finish_abort()
                 return
-            if len(resp) >= 7 and resp[6] == 2:
-                self.finished.emit(False, f"数据包 #{idx} 应答失败")
-                return
-
-            pct = 5 + int((idx + 1) / total_pkts * 80)
-            msg = f"③ 传输中  [{idx+1}/{total_pkts}]  {pct}%"
-            self.progress.emit(pct, msg)
-            if (idx + 1) % 20 == 0 or idx == total_pkts - 1:
-                self._log("info", f"[MCU OTA]   {msg}")
-
-        # ④ 文件尾包
-        if self._abort:
-            self._finish_abort()
-            return
-        self.phase_changed.emit(3)
-        self.progress.emit(87, "④ 发送文件尾包...")
-        frame_tail = _mcu_build_frame(0x89, b"")
-        self._log("tx", "[MCU OTA] → 0x89 文件尾包")
-        await _write(frame_tail)
-        resp = await _wait_resp(6.0)
-        if resp:
-            self._log("rx", f"[MCU OTA] ← 0x89 文件尾应答: {resp.hex().upper()}")
-
-        # ⑤ 启动 OTA
-        if self._abort:
-            self._finish_abort()
-            return
-        self.phase_changed.emit(4)
-        self.progress.emit(92, "⑤ 启动 OTA 升级...")
-        params_90 = (
-            bytes([0x11, 0x01])
-            + struct.pack(">I", fw_size)
-            + struct.pack(">H", fw_crc)
-        )
-        frame_90 = _mcu_build_frame(0x90, params_90)
-        self._log("tx", f"[MCU OTA] → 0x90 启动OTA (size={fw_size}, crc=0x{fw_crc:04X})")
-        await _write(frame_90)
-        resp = await _wait_resp(10.0)
-        if resp:
-            result = resp[4] if len(resp) > 4 else 0xFF
-            if result == 0:
-                self._log("ok", "[MCU OTA] ← 0x90 OTA 已启动，设备重启中...")
+            self.phase_changed.emit(1)
+            self.progress.emit(5, "② 发送文件头包...")
+            params_hdr = bytes([2]) + struct.pack("<I", fw_size)
+            frame_hdr  = _mcu_build_frame(0x89, params_hdr)
+            self._log("tx", f"[MCU OTA] → 0x89 文件头包 (type=2, size={fw_size})")
+            await _write(frame_hdr)
+            resp = await _wait_resp(6.0)
+            if resp:
+                self._log("rx", f"[MCU OTA] ← 0x89 文件头应答: {resp.hex().upper()}")
+                if len(resp) >= 7 and resp[6] != 0:
+                    self.finished.emit(False, f"文件头包被拒绝（错误码={resp[6]}）")
+                    return
             else:
-                self._log("warn", f"[MCU OTA] ← 0x90 应答码={result}（设备可能已断开，属正常）")
-        else:
-            self._log("info", "[MCU OTA] ← 设备已断开蓝牙（重启中，属正常现象）")
+                self._log("warn", "[MCU OTA] 文件头包无应答，继续...")
 
-        self.progress.emit(100, "升级完成，设备正在重启…")
-        self.finished.emit(True, "MCU 固件升级成功，设备正在重启")
+            # ③ 数据包
+            if self._abort:
+                self._finish_abort()
+                return
+            self.phase_changed.emit(2)
+            total_pkts = (fw_size + _MCU_PACKET_SIZE - 1) // _MCU_PACKET_SIZE
+            self._log("info", f"[MCU OTA] 共 {total_pkts} 个数据包（{_MCU_PACKET_SIZE} B/包）")
+
+            for idx in range(total_pkts):
+                if self._abort:
+                    self._finish_abort()
+                    return
+                chunk = fw_data[idx * _MCU_PACKET_SIZE:(idx + 1) * _MCU_PACKET_SIZE]
+                padded = chunk.ljust(_MCU_PACKET_SIZE, b"\x00")
+                params_pkt = struct.pack("<H", idx) + padded
+                frame_pkt  = _mcu_build_frame(0x89, params_pkt)
+                await _write(frame_pkt)
+                resp = await _wait_resp(5.0)
+                if not resp:
+                    self.finished.emit(False, f"数据包 #{idx} 无应答（超时）")
+                    return
+                if len(resp) >= 7 and resp[6] == 2:
+                    self.finished.emit(False, f"数据包 #{idx} 应答失败")
+                    return
+
+                pct = 5 + int((idx + 1) / total_pkts * 80)
+                msg = f"③ 传输中  [{idx+1}/{total_pkts}]  {pct}%"
+                self.progress.emit(pct, msg)
+                if (idx + 1) % 20 == 0 or idx == total_pkts - 1:
+                    self._log("info", f"[MCU OTA]   {msg}")
+
+            # ④ 文件尾包
+            if self._abort:
+                self._finish_abort()
+                return
+            self.phase_changed.emit(3)
+            self.progress.emit(87, "④ 发送文件尾包...")
+            frame_tail = _mcu_build_frame(0x89, b"")
+            self._log("tx", "[MCU OTA] → 0x89 文件尾包")
+            await _write(frame_tail)
+            resp = await _wait_resp(6.0)
+            if resp:
+                self._log("rx", f"[MCU OTA] ← 0x89 文件尾应答: {resp.hex().upper()}")
+
+            # ⑤ 启动 OTA
+            if self._abort:
+                self._finish_abort()
+                return
+            self.phase_changed.emit(4)
+            self.progress.emit(92, "⑤ 启动 OTA 升级...")
+            params_90 = (
+                bytes([0x11, 0x01])
+                + struct.pack(">I", fw_size)
+                + struct.pack(">H", fw_crc)
+            )
+            frame_90 = _mcu_build_frame(0x90, params_90)
+            self._log("tx", f"[MCU OTA] → 0x90 启动OTA (size={fw_size}, crc=0x{fw_crc:04X})")
+            await _write(frame_90)
+            resp = await _wait_resp(10.0)
+            if resp:
+                result = resp[4] if len(resp) > 4 else 0xFF
+                if result == 0:
+                    self._log("ok", "[MCU OTA] ← 0x90 OTA 已启动，设备重启中...")
+                else:
+                    self._log("warn", f"[MCU OTA] ← 0x90 应答码={result}（设备可能已断开，属正常）")
+            else:
+                self._log("info", "[MCU OTA] ← 设备已断开蓝牙（重启中，属正常现象）")
+
+            self.progress.emit(100, "升级完成，设备正在重启…")
+            self.finished.emit(True, "MCU 固件升级成功，设备正在重启")
+
+        finally:
+            # 恢复原始 FFF2 通知回调（若设备仍连接）
+            if proto:
+                try:
+                    await client.stop_notify(NOTIFY_UUID)
+                    await client.start_notify(NOTIFY_UUID, proto._on_response)
+                    self._log("info", "[MCU OTA] FFF2 通知回调已恢复")
+                except Exception:
+                    pass  # 设备可能已断开
 
     def _log(self, level: str, msg: str):
         self.log_msg.emit(msg, level)
