@@ -115,7 +115,11 @@ class McuOtaThread(QThread):
                 return b""
             return bytes(_last_notify)
 
-        async def _write(frame: bytes):
+        async def _write(frame: bytes, desc: str = "", hex: bool = True):
+            if hex:
+                self._log("tx", f"[MCU OTA] raw TX → {desc}: {frame.hex().upper()}")
+            else:
+                self._log("tx", f"[MCU OTA] → {desc} ({len(frame)}B)")
             await client.write_gatt_char(WRITE_UUID, frame, response=not without_resp)
 
         try:
@@ -127,7 +131,7 @@ class McuOtaThread(QThread):
             self.progress.emit(2, "① 查询设备固件版本...")
             self._log("tx", "[MCU OTA] → 0x88 查询版本")
             frame_88 = _mcu_build_frame(0x88, bytes([0x00]))
-            await _write(frame_88)
+            await _write(frame_88, desc="0x88 查询版本")
             resp = await _wait_resp(6.0)
             if resp:
                 self._log("rx", f"[MCU OTA] ← 0x88 应答: {resp.hex().upper()}")
@@ -141,7 +145,7 @@ class McuOtaThread(QThread):
             params_hdr = bytes([2]) + struct.pack("<I", fw_size)
             frame_hdr  = _mcu_build_frame(0x89, params_hdr)
             self._log("tx", f"[MCU OTA] → 0x89 文件头包 (type=2, size={fw_size})")
-            await _write(frame_hdr)
+            await _write(frame_hdr, desc="0x89 文件头")
             resp = await _wait_resp(6.0)
             if resp:
                 self._log("rx", f"[MCU OTA] ← 0x89 文件头应答: {resp.hex().upper()}")
@@ -167,7 +171,7 @@ class McuOtaThread(QThread):
                 padded = chunk.ljust(_MCU_PACKET_SIZE, b"\x00")
                 params_pkt = struct.pack("<H", idx) + padded
                 frame_pkt  = _mcu_build_frame(0x89, params_pkt)
-                await _write(frame_pkt)
+                await _write(frame_pkt, desc=f"0x89 数据包 #{idx+1}/{total_pkts}", hex=False)
                 resp = await _wait_resp(5.0)
                 if not resp:
                     self.finished.emit(False, f"数据包 #{idx} 无应答（超时）")
@@ -190,7 +194,7 @@ class McuOtaThread(QThread):
             self.progress.emit(87, "④ 发送文件尾包...")
             frame_tail = _mcu_build_frame(0x89, b"")
             self._log("tx", "[MCU OTA] → 0x89 文件尾包")
-            await _write(frame_tail)
+            await _write(frame_tail, desc="0x89 文件尾")
             resp = await _wait_resp(6.0)
             if resp:
                 self._log("rx", f"[MCU OTA] ← 0x89 文件尾应答: {resp.hex().upper()}")
@@ -208,7 +212,7 @@ class McuOtaThread(QThread):
             )
             frame_90 = _mcu_build_frame(0x90, params_90)
             self._log("tx", f"[MCU OTA] → 0x90 启动OTA (size={fw_size}, crc=0x{fw_crc:04X})")
-            await _write(frame_90)
+            await _write(frame_90, desc="0x90 启动OTA")
             resp = await _wait_resp(10.0)
             if resp:
                 result = resp[4] if len(resp) > 4 else 0xFF
