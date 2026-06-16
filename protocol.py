@@ -911,7 +911,7 @@ class AIPenProtocol:
                 progress_cb(total_chunks + 1, total_chunks + 2, "发送启动升级命令...")
 
             ota_params = (
-                bytes([0x11, 0x01])
+                bytes([0xAA, 0x01])          # OTA_WIFI(0xAA) + component_mask bit0=AI7194T
                 + struct.pack(">I", file_size)
                 + struct.pack(">H", file_crc)
             )
