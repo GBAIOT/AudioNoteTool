@@ -833,6 +833,32 @@ class AIPenProtocol:
                     info["versions"] = p[2:].hex()
         return info
 
+    async def query_dsp_version(self) -> Dict:
+        """
+        查询 DSP 固件版本（旧固件使用 0x09 命令，向后兼容）
+        
+        协议参考：录音笔蓝牙通信协议.md §4.7 (0x09) 软件版本读取命令
+        旧固件仅支持此命令，返回 3 字节 ASCII 版本如 "206" = v2.06。
+        新固件应使用 0x15（双组件版本读取命令）。
+        """
+        r = await self.send_command(0x09, timeout=8.0)
+        p = r.get("params", b"") if r else b""
+        info = {"success": False, "versions": ""}
+        if p:
+            try:
+                ver = p.decode("utf-8", errors="replace").strip("\x00")
+                if len(ver) >= 3 and ver.isdigit():
+                    major = ver[0]
+                    minor = ver[1:]
+                    info["versions"] = f"v{major}.{minor}"
+                    info["success"] = True
+                elif ver:
+                    info["versions"] = ver
+                    info["success"] = True
+            except Exception:
+                pass
+        return info
+
     async def ota_upgrade_bluetooth(self, firmware_path: str, progress_cb=None) -> bool:
         CHUNK_SIZE = 240
         try:
@@ -885,19 +911,43 @@ class AIPenProtocol:
                 progress_cb(total_chunks + 1, total_chunks + 2, "发送启动升级命令...")
 
             ota_params = (
-                bytes([0x11, 0x01])
+                bytes([0xAA, 0x01])          # OTA_WIFI(0xAA) + component_mask bit0=AI7194T
                 + struct.pack(">I", file_size)
-                + struct.pack(">H", file_crc)
+                + struct.pack("<H", file_crc)
             )
-            r = await self.send_command(0x90, ota_params, timeout=15.0)
-            p = r.get("params", b"") if r else b""
-            ok = len(p) >= 1 and p[0] == 0x00
+            # 0x90响应由DSP Ota_Ack发出，其GetCRC16算法与工具crc16不同，需手动读响应绕过CRC
+            frame = build_frame(0x90, ota_params)
+            while not self._resp_queue.empty():
+                self._resp_queue.get_nowait()
+            if not await self._write(frame):
+                self._log("❌ 0x90 发送失败", "err")
+                return False
+            ok = False
+            deadline = asyncio.get_event_loop().time() + 15.0
+            while asyncio.get_event_loop().time() < deadline:
+                remain = deadline - asyncio.get_event_loop().time()
+                if remain <= 0:
+                    break
+                try:
+                    chunk = await asyncio.wait_for(self._resp_queue.get(), timeout=min(remain, 1.0))
+                except asyncio.TimeoutError:
+                    continue
+                if not chunk or len(chunk) < 5 or chunk[0] != 0x5A:
+                    continue
+                p_len = chunk[1]
+                p_total = 2 + p_len
+                if len(chunk) < p_total:
+                    continue
+                if chunk[2] == 0x90 and p_len >= 4:
+                    ok = chunk[3] == 0x00
+                    self._log(f"{'✅' if ok else '❌'} 0x90 响应: status=0x{chunk[3]:02X}", "ok" if ok else "err")
+                    break
             if ok:
                 self._log("✅ OTA 升级命令确认，设备将重启", "ok")
                 if progress_cb:
                     progress_cb(total_chunks + 2, total_chunks + 2, "升级成功，等待设备重启...")
             else:
-                self._log(f"❌ 0x90 启动OTA失败: {p.hex() if p else 'None'}", "err")
+                self._log("❌ 0x90 启动OTA失败", "err")
             return ok
 
         except Exception as e:

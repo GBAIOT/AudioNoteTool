@@ -40,10 +40,15 @@ def parse_std_frame(data: bytes) -> Optional[Dict]:
     if len(data) < total:
         return None
     body = data[1: total - 2]
-    crc_recv = struct.unpack_from("<H", data, total - 2)[0]
-    if crc16(body) != crc_recv:
-        return None
-    return {"cmd": data[2], "params": body[2:]}
+    crc_recv_le = struct.unpack_from("<H", data, total - 2)[0]
+    crc_recv_be = struct.unpack_from(">H", data, total - 2)[0]
+    crc_calc = crc16(body)
+    if crc_calc == crc_recv_le:
+        return {"cmd": data[2], "params": body[2:]}
+    # DSP Ota_Ack 发送大端 CRC（高字节在前），兜底尝试
+    if crc_calc == crc_recv_be:
+        return {"cmd": data[2], "params": body[2:]}
+    return None
 
 
 def parse_audio_frame(data: bytes) -> Optional[Dict]:

@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import QMessageBox
 from bleak import BleakScanner
 
 from .constants import UUID_FFF1, UUID_FFE1, UUID_FFE2, FILE_FORMAT
-from .utils import crc16, fmt_size
+from .utils import crc16, build_frame, fmt_size
 from .protocol import AIPenProtocol
 
 
@@ -185,6 +185,9 @@ class BleWorker(QObject):
 
     def query_fw_version(self):
         self.submit(self._query_fw_version())
+
+    def query_dsp_version(self):
+        self.submit(self._query_dsp_version())
 
     def start_ota_bluetooth(self, firmware_path: str):
         self.submit(self._start_ota_bluetooth(firmware_path))
@@ -543,6 +546,14 @@ class BleWorker(QObject):
         self.log_msg.emit(f"📟 固件版本: {ver}", "warn" if ver.startswith("查询超时") else "info")
         self.transcription_status.emit({"_fw_version": ver})
 
+    async def _query_dsp_version(self):
+        if not self._client:
+            return
+        info = await self._client.query_dsp_version()
+        ver = info.get("versions", "") or "查询失败"
+        self.log_msg.emit(f"📟 DSP 固件版本: {ver}", "info")
+        self.transcription_status.emit({"_dsp_version": ver})
+
     async def _start_ota_bluetooth(self, firmware_path: str):
         self.log_msg.emit("⚠️  当前固件版本不支持蓝牙OTA升级，请使用WiFi方式", "warn")
         self.ota_completed.emit(False, "当前固件不支持蓝牙OTA，请使用WiFi升级")
@@ -824,7 +835,7 @@ class BleWorker(QObject):
                 return await self._auto_connect_wifi_macos(ssid, password, notify_failure=notify_failure)
             return await self._auto_connect_wifi_pywifi(ssid, password, notify_failure=notify_failure)
         except ImportError:
-            self.log_msg.emit("   ❌ 缺少pywifi库，请安装: pip install pywifi", "err")
+            self.log_msg.emit("   ❌ pywifi 依赖缺失，请安装: pip install pywifi comtypes", "err")
             if notify_failure:
                 self.wifi_connected.emit(False, "缺少pywifi库")
             return False
@@ -928,20 +939,48 @@ class BleWorker(QObject):
             file_crc = crc16(fw_data)
 
             ota_params = (
-                bytes([0x10, 0x01])  # method=WiFi, mask=1
+                bytes([0xAA, 0x01])  # OTA_WIFI(0xAA) + mask=1 (AI7194T录音固件)
                 + struct.pack(">I", file_size)
-                + struct.pack(">H", file_crc)
+                + struct.pack("<H", file_crc)
             )
 
             if self._client:
-                r = await self._client.send_command(0x90, ota_params, timeout=15.0)
-                p = r.get("params", b"") if r else b""
-                ok = len(p) >= 1 and p[0] == 0x00
+                # 0x90响应由DSP Ota_Ack发出，其GetCRC16算法与工具crc16不同，需手动读响应绕过CRC
+                frame = build_frame(0x90, ota_params)
+                while not self._client._resp_queue.empty():
+                    self._client._resp_queue.get_nowait()
+                if not await self._client._write(frame):
+                    self.log_msg.emit("❌ 0x90 发送失败", "err")
+                    self.ota_completed.emit(False, "0x90发送失败")
+                    return
+                ok = False
+                deadline = asyncio.get_event_loop().time() + 15.0
+                while asyncio.get_event_loop().time() < deadline:
+                    remain = deadline - asyncio.get_event_loop().time()
+                    if remain <= 0:
+                        break
+                    try:
+                        chunk = await asyncio.wait_for(
+                            self._client._resp_queue.get(), timeout=min(remain, 1.0))
+                    except asyncio.TimeoutError:
+                        continue
+                    if not chunk or len(chunk) < 5 or chunk[0] != 0x5A:
+                        continue
+                    p_len = chunk[1]
+                    p_total = 2 + p_len
+                    if len(chunk) < p_total:
+                        continue
+                    if chunk[2] == 0x90 and p_len >= 4:
+                        ok = chunk[3] == 0x00
+                        self.log_msg.emit(
+                            f"{'✅' if ok else '❌'} 0x90 响应: status=0x{chunk[3]:02X}",
+                            "ok" if ok else "err")
+                        break
                 if ok:
                     self.log_msg.emit("✅ 0x90 OTA启动命令成功！设备开始升级...", "ok")
                     self.ota_completed.emit(True, "升级指令已发送，设备正在升级")
                 else:
-                    self.log_msg.emit(f"❌ 0x90 OTA启动失败: {p.hex() if p else 'None'}", "err")
+                    self.log_msg.emit("❌ 0x90 OTA启动失败", "err")
                     self.ota_completed.emit(False, "OTA启动命令失败")
             else:
                 self.log_msg.emit("❌ 设备连接已断开", "err")

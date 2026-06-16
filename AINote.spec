@@ -13,8 +13,8 @@ from pathlib import Path
 block_cipher = None
 
 # SPECPATH 由 PyInstaller 自动注入，指向 spec 文件所在目录
-# spec 在项目根目录，所以 ROOT 即 SPECPATH 的父目录
-ROOT = Path(SPECPATH).resolve().parent
+# spec 与 run_ainote.py 在同一目录，ROOT 即 SPECPATH 自身
+ROOT = Path(SPECPATH).resolve()
 
 a = Analysis(
     [str(ROOT / "run_ainote.py")],
@@ -31,6 +31,10 @@ a = Analysis(
         "AudioNote_Tool.dialogs",
         "AudioNote_Tool.mcu_ota",
         "AudioNote_Tool.main_window",
+        "pywifi",
+        "pywifi.const",
+        "pywifi._wifiutil_win",
+        "comtypes",
     ],
     hookspath=[],
     hooksconfig={},
