@@ -913,17 +913,41 @@ class AIPenProtocol:
             ota_params = (
                 bytes([0xAA, 0x01])          # OTA_WIFI(0xAA) + component_mask bit0=AI7194T
                 + struct.pack(">I", file_size)
-                + struct.pack(">H", file_crc)
+                + struct.pack("<H", file_crc)
             )
-            r = await self.send_command(0x90, ota_params, timeout=15.0)
-            p = r.get("params", b"") if r else b""
-            ok = len(p) >= 1 and p[0] == 0x00
+            # 0x90响应由DSP Ota_Ack发出，其GetCRC16算法与工具crc16不同，需手动读响应绕过CRC
+            frame = build_frame(0x90, ota_params)
+            while not self._resp_queue.empty():
+                self._resp_queue.get_nowait()
+            if not await self._write(frame):
+                self._log("❌ 0x90 发送失败", "err")
+                return False
+            ok = False
+            deadline = asyncio.get_event_loop().time() + 15.0
+            while asyncio.get_event_loop().time() < deadline:
+                remain = deadline - asyncio.get_event_loop().time()
+                if remain <= 0:
+                    break
+                try:
+                    chunk = await asyncio.wait_for(self._resp_queue.get(), timeout=min(remain, 1.0))
+                except asyncio.TimeoutError:
+                    continue
+                if not chunk or len(chunk) < 5 or chunk[0] != 0x5A:
+                    continue
+                p_len = chunk[1]
+                p_total = 2 + p_len
+                if len(chunk) < p_total:
+                    continue
+                if chunk[2] == 0x90 and p_len >= 4:
+                    ok = chunk[3] == 0x00
+                    self._log(f"{'✅' if ok else '❌'} 0x90 响应: status=0x{chunk[3]:02X}", "ok" if ok else "err")
+                    break
             if ok:
                 self._log("✅ OTA 升级命令确认，设备将重启", "ok")
                 if progress_cb:
                     progress_cb(total_chunks + 2, total_chunks + 2, "升级成功，等待设备重启...")
             else:
-                self._log(f"❌ 0x90 启动OTA失败: {p.hex() if p else 'None'}", "err")
+                self._log("❌ 0x90 启动OTA失败", "err")
             return ok
 
         except Exception as e:
