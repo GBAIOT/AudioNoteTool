@@ -569,40 +569,38 @@ class BleWorker(QObject):
                         return next_line.split(":", 1)[1].strip()
         return "en0"
 
-    async def _get_macos_current_ssid(self, iface: str) -> Optional[str]:
-        code, out, _ = await self._run_system_cmd("networksetup", "-getairportnetwork", iface)
-        if code == 0 and out:
-            for prefix in (
-                "You are connected to Wi-Fi network: ",
-                "You are connected to Wi-fi network: ",
-                "Current Wi-Fi Network: ",
-                "You are connected to AirPort network: ",
-            ):
-                if prefix in out:
-                    return out.split(prefix, 1)[1].strip()
-            if ": " in out and "not associated" not in out.lower():
-                return out.rsplit(": ", 1)[-1].strip()
-
-        airport = (
-            "/System/Library/PrivateFrameworks/Apple80211.framework"
-            "/Versions/Current/Resources/airport"
-        )
-        if os.path.isfile(airport):
-            code, out, _ = await self._run_system_cmd(airport, "-I")
-            if code == 0:
-                for line in out.splitlines():
-                    stripped = line.strip()
-                    if stripped.startswith("SSID:"):
-                        ssid = stripped.split(":", 1)[1].strip()
-                        if ssid:
-                            return ssid
+    async def _get_macos_wifi_ipv4(self, iface: str) -> Optional[str]:
+        code, out, _ = await self._run_system_cmd("ipconfig", "getifaddr", iface)
+        if code == 0:
+            ip = out.strip()
+            if ip:
+                return ip
         return None
 
-    async def _is_macos_wifi_connected(self, iface: str, target_ssid: str) -> bool:
-        current = await self._get_macos_current_ssid(iface)
-        if current and current == target_ssid:
+    async def _is_macos_wifi_link_active(self, iface: str) -> bool:
+        code, out, _ = await self._run_system_cmd("ipconfig", "getsummary", iface)
+        return code == 0 and "LinkStatusActive : TRUE" in out
+
+    async def _get_macos_wifi_status_text(self, iface: str) -> str:
+        ipv4 = await self._get_macos_wifi_ipv4(iface)
+        if ipv4:
+            return f"IP {ipv4}"
+        if await self._is_macos_wifi_link_active(iface):
+            return "链路已激活"
+        return ""
+
+    async def _is_macos_wifi_connected(
+        self,
+        iface: str,
+        *,
+        baseline_ipv4: Optional[str] = None,
+    ) -> bool:
+        ipv4 = await self._get_macos_wifi_ipv4(iface)
+        if not ipv4 or not await self._is_macos_wifi_link_active(iface):
+            return False
+        if baseline_ipv4 is None:
             return True
-        return False
+        return ipv4 != baseline_ipv4
 
     async def _wait_wifi_connected(
         self, ssid: str, is_connected, *,
@@ -655,6 +653,8 @@ class BleWorker(QObject):
             return False
         self.log_msg.emit(f"   📡 使用网卡: {iface}", "info")
 
+        baseline_ipv4 = await self._get_macos_wifi_ipv4(iface)
+
         code, out, err = await self._run_system_cmd(
             "networksetup", "-setairportnetwork", iface, ssid, password
         )
@@ -665,11 +665,13 @@ class BleWorker(QObject):
                 self.wifi_connected.emit(False, msg)
             return False
 
-        async def is_connected(target_ssid: str) -> bool:
-            return await self._is_macos_wifi_connected(iface, target_ssid)
+        async def is_connected(_target_ssid: str) -> bool:
+            return await self._is_macos_wifi_connected(
+                iface, baseline_ipv4=baseline_ipv4
+            )
 
         async def status_cb():
-            return await self._get_macos_current_ssid(iface)
+            return await self._get_macos_wifi_status_text(iface)
 
         if not await self._wait_wifi_connected(
             ssid, is_connected,
@@ -681,6 +683,7 @@ class BleWorker(QObject):
 
     async def _wait_manual_wifi_macos(self, ssid: str, password: str) -> bool:
         iface = await self._get_macos_wifi_interface() or "en0"
+        baseline_ipv4 = await self._get_macos_wifi_ipv4(iface)
         self.log_msg.emit("⚠️  自动连接失败，请手动连接WiFi", "warn")
         self.log_msg.emit(
             f"📱 请在系统WiFi设置中手动连接：\n   SSID: {ssid}\n   密码: {password}",
@@ -698,28 +701,28 @@ class BleWorker(QObject):
         self.wifi_dialog_requested.emit("WiFi连接确认", text)
 
         for i in range(600):
-            if await self._is_macos_wifi_connected(iface, ssid):
+            if await self._is_macos_wifi_connected(iface, baseline_ipv4=baseline_ipv4):
                 self.log_msg.emit("   ✅ 检测到WiFi已连接！", "ok")
                 return True
 
             if self._dialog_event.is_set():
                 reply = self._dialog_result
                 if reply == QMessageBox.StandardButton.Ok:
-                    if await self._is_macos_wifi_connected(iface, ssid):
+                    if await self._is_macos_wifi_connected(iface, baseline_ipv4=baseline_ipv4):
                         self.log_msg.emit("   ✅ 用户确认，WiFi已连接", "ok")
-                        return True
-                    self.log_msg.emit("   ⚠️ 尚未检测到WiFi连接，继续等待...", "warn")
-                    # 重新显示对话框
-                    self._dialog_event.clear()
-                    self._dialog_result = 0
-                    self.wifi_dialog_requested.emit("WiFi连接确认", text)
+                    else:
+                        self.log_msg.emit(
+                            "   ✅ 用户确认已连接（继续流程）",
+                            "ok",
+                        )
+                    return True
                 elif reply == QMessageBox.StandardButton.Cancel:
                     self.log_msg.emit("❌ 用户取消了WiFi连接", "warn")
                     return False
 
             if i > 0 and i % 10 == 0:
-                detected = await self._get_macos_current_ssid(iface)
-                hint = f"，当前: {detected}" if detected else ""
+                status = await self._get_macos_wifi_status_text(iface)
+                hint = f"，当前: {status}" if status else ""
                 self.log_msg.emit(f"   ⏳ 等待手动连接WiFi... ({i // 2}s{hint})", "info")
             await asyncio.sleep(0.5)
 
