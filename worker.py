@@ -860,7 +860,11 @@ class BleWorker(QObject):
             return
 
         self.log_msg.emit(f"✅ 步骤1完成: 获取WiFi信息成功 (SSID: {ssid})", "ok")
+        self.ota_progress.emit(11, 100, "获取WiFi信息完成")
+
+        # 步骤2: 开启WiFi热点
         self.log_msg.emit("📡 步骤2/9: 开启设备WiFi热点...", "info")
+        self.ota_progress.emit(11, 100, "正在开启设备WiFi热点...")
         try:
             if self._client:
                 wifi_result = await self._client.set_wifi(True)
@@ -876,9 +880,12 @@ class BleWorker(QObject):
             self.log_msg.emit(f"❌ WiFi开启异常: {e}", "err")
             self.ota_completed.emit(False, f"WiFi开启失败: {e}")
             return
+        self.ota_progress.emit(22, 100, "WiFi热点已开启")
 
+        # 步骤3: 自动连接WiFi
         self.log_msg.emit("🔗 步骤3/9: 正在尝试自动连接WiFi热点...", "info")
         self.status_msg.emit("正在自动连接WiFi...")
+        self.ota_progress.emit(22, 100, "正在自动连接WiFi...")
         auto_connect_success = await self._auto_connect_wifi(ssid, wifi_password, notify_failure=False)
 
         if not auto_connect_success:
@@ -891,7 +898,11 @@ class BleWorker(QObject):
                 return
 
         self.log_msg.emit("✅ 步骤3完成: WiFi已连接", "ok")
+        self.ota_progress.emit(33, 100, "WiFi连接成功")
+
+        # 步骤4: 获取FTP信息
         self.log_msg.emit("📡 步骤4/9: 获取FTP相关信息...", "info")
+        self.ota_progress.emit(33, 100, "正在获取FTP信息...")
         try:
             if not self._client:
                 self.log_msg.emit("❌ 设备未连接", "err")
@@ -914,22 +925,35 @@ class BleWorker(QObject):
                 return
 
             self.log_msg.emit(f"✅ 步骤4完成: FTP IP={ftp_ip}:{ftp_port}, User={ftp_user}", "ok")
+            self.ota_progress.emit(44, 100, f"FTP信息获取成功: {ftp_ip}")
 
-            # 步骤5-6: 连接FTP并上传
+            # 步骤5: 连接FTP
             self.log_msg.emit("🔗 步骤5/9: 连接FTP服务器...", "info")
+            self.ota_progress.emit(44, 100, "正在连接FTP服务器...")
             ftp = ftplib.FTP()
             ftp.connect(ftp_ip, ftp_port, timeout=30)
             ftp.login(ftp_user, ftp_pass)
             self.log_msg.emit("✅ 步骤5完成: FTP连接成功", "ok")
+            self.ota_progress.emit(55, 100, "FTP连接成功")
 
+            # 步骤6: 分块上传固件并实时更新进度
             self.log_msg.emit("📤 步骤6/9: 上传固件到设备...", "info")
+            file_size = os.path.getsize(firmware_path)
+            uploaded = [0]
+            def _upload_cb(chunk):
+                uploaded[0] += len(chunk)
+                # 步骤6占55%~66%区间
+                pct = 55 + int(uploaded[0] * 11 / file_size)
+                self.ota_progress.emit(min(pct, 66), 100, f"正在上传固件... {uploaded[0]*100//file_size}%")
             with open(firmware_path, "rb") as f:
-                ftp.storbinary("STOR audio.bin", f)
+                ftp.storbinary("STOR audio.bin", f, blocksize=32768, callback=_upload_cb)
             self.log_msg.emit("✅ 步骤6完成: 固件已上传 (audio.bin)", "ok")
             ftp.quit()
+            self.ota_progress.emit(66, 100, "固件上传完成")
 
             # 步骤7-8: 发出0x90升级指令
             self.log_msg.emit("📡 步骤7-8/9: 发送升级指令...", "info")
+            self.ota_progress.emit(77, 100, "正在发送升级指令...")
             file_size = os.path.getsize(firmware_path)
             with open(firmware_path, "rb") as f:
                 fw_data = f.read()
@@ -951,7 +975,7 @@ class BleWorker(QObject):
                     self.ota_completed.emit(False, "0x90发送失败")
                     return
                 ok = False
-                deadline = asyncio.get_event_loop().time() + 15.0
+                deadline = asyncio.get_event_loop().time() + 30.0
                 while asyncio.get_event_loop().time() < deadline:
                     remain = deadline - asyncio.get_event_loop().time()
                     if remain <= 0:
@@ -974,7 +998,9 @@ class BleWorker(QObject):
                             "ok" if ok else "err")
                         break
                 if ok:
+                    self.ota_progress.emit(88, 100, "升级指令已发送")
                     self.log_msg.emit("✅ 0x90 OTA启动命令成功！设备开始升级...", "ok")
+                    self.ota_progress.emit(100, 100, "升级成功，等待设备重启...")
                     self.ota_completed.emit(True, "升级指令已发送，设备正在升级")
                 else:
                     self.log_msg.emit("❌ 0x90 OTA启动失败", "err")
