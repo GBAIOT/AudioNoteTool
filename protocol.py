@@ -833,6 +833,32 @@ class AIPenProtocol:
                     info["versions"] = p[2:].hex()
         return info
 
+    async def query_dsp_version(self) -> Dict:
+        """
+        查询 DSP 固件版本（旧固件使用 0x09 命令，向后兼容）
+        
+        协议参考：录音笔蓝牙通信协议.md §4.7 (0x09) 软件版本读取命令
+        旧固件仅支持此命令，返回 3 字节 ASCII 版本如 "206" = v2.06。
+        新固件应使用 0x15（双组件版本读取命令）。
+        """
+        r = await self.send_command(0x09, timeout=8.0)
+        p = r.get("params", b"") if r else b""
+        info = {"success": False, "versions": ""}
+        if p:
+            try:
+                ver = p.decode("utf-8", errors="replace").strip("\x00")
+                if len(ver) >= 3 and ver.isdigit():
+                    major = ver[0]
+                    minor = ver[1:]
+                    info["versions"] = f"v{major}.{minor}"
+                    info["success"] = True
+                elif ver:
+                    info["versions"] = ver
+                    info["success"] = True
+            except Exception:
+                pass
+        return info
+
     async def ota_upgrade_bluetooth(self, firmware_path: str, progress_cb=None) -> bool:
         CHUNK_SIZE = 240
         try:

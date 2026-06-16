@@ -1283,8 +1283,11 @@ class MainWindow(QMainWindow):
         if "_fw_version" in status:
             ver = status["_fw_version"]
             display = ver if ver else "--"
-            self.lbl_fw_version.setText(f"当前固件版本: {display}")
             self.lbl_mcu_fw_version.setText(f"当前 MCU 固件版本: {display}")
+        if "_dsp_version" in status:
+            ver = status["_dsp_version"]
+            display = ver if ver else "--"
+            self.lbl_fw_version.setText(f"当前固件版本: {display}")
         if "_asr_set" in status:
             ok = status.get("_asr_ok", False)
             en = status.get("_asr_set", False)
@@ -1299,7 +1302,7 @@ class MainWindow(QMainWindow):
         if not self._connected:
             self._warn("请先连接设备")
             return
-        self.worker.query_fw_version()
+        self.worker.query_dsp_version()
 
     def _do_select_firmware(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择固件文件", "", "固件文件 (*.lwf *.hex);;所有文件 (*)")

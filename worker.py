@@ -186,6 +186,9 @@ class BleWorker(QObject):
     def query_fw_version(self):
         self.submit(self._query_fw_version())
 
+    def query_dsp_version(self):
+        self.submit(self._query_dsp_version())
+
     def start_ota_bluetooth(self, firmware_path: str):
         self.submit(self._start_ota_bluetooth(firmware_path))
 
@@ -542,6 +545,14 @@ class BleWorker(QObject):
         ver = info.get("versions", "") or "查询超时（设备不支持 0x88 命令）"
         self.log_msg.emit(f"📟 固件版本: {ver}", "warn" if ver.startswith("查询超时") else "info")
         self.transcription_status.emit({"_fw_version": ver})
+
+    async def _query_dsp_version(self):
+        if not self._client:
+            return
+        info = await self._client.query_dsp_version()
+        ver = info.get("versions", "") or "查询失败"
+        self.log_msg.emit(f"📟 DSP 固件版本: {ver}", "info")
+        self.transcription_status.emit({"_dsp_version": ver})
 
     async def _start_ota_bluetooth(self, firmware_path: str):
         self.log_msg.emit("⚠️  当前固件版本不支持蓝牙OTA升级，请使用WiFi方式", "warn")
