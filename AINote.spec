@@ -34,6 +34,7 @@ a = Analysis(
         "pywifi",
         "pywifi.const",
         "pywifi._wifiutil_win",
+        "comtypes",
     ],
     hookspath=[],
     hooksconfig={},

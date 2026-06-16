@@ -832,7 +832,7 @@ class BleWorker(QObject):
                 return await self._auto_connect_wifi_macos(ssid, password, notify_failure=notify_failure)
             return await self._auto_connect_wifi_pywifi(ssid, password, notify_failure=notify_failure)
         except ImportError:
-            self.log_msg.emit("   ❌ 缺少pywifi库，请安装: pip install pywifi", "err")
+            self.log_msg.emit("   ❌ pywifi 依赖缺失，请安装: pip install pywifi comtypes", "err")
             if notify_failure:
                 self.wifi_connected.emit(False, "缺少pywifi库")
             return False
