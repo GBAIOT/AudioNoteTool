@@ -923,7 +923,7 @@ class AIPenProtocol:
                 self._log("❌ 0x90 发送失败", "err")
                 return False
             ok = False
-            deadline = asyncio.get_event_loop().time() + 30.0
+            deadline = asyncio.get_event_loop().time() + 90.0
             while asyncio.get_event_loop().time() < deadline:
                 remain = deadline - asyncio.get_event_loop().time()
                 if remain <= 0:

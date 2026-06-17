@@ -975,7 +975,7 @@ class BleWorker(QObject):
                     self.ota_completed.emit(False, "0x90发送失败")
                     return
                 ok = False
-                deadline = asyncio.get_event_loop().time() + 30.0
+                deadline = asyncio.get_event_loop().time() + 90.0
                 while asyncio.get_event_loop().time() < deadline:
                     remain = deadline - asyncio.get_event_loop().time()
                     if remain <= 0:
