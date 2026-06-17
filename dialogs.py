@@ -1,5 +1,5 @@
 """
-AI-PEN 录音笔蓝牙管理工具 - 对话框组件
+AINote 录音笔蓝牙管理工具 - 对话框组件
 """
 
 from PyQt6.QtWidgets import (

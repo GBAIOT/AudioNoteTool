@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AI-PEN BLE Manager — PyInstaller 打包脚本
+AINote BLE Manager — PyInstaller 打包脚本
 用法:
     pyinstaller AINote.spec
 

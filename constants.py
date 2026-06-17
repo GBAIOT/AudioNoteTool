@@ -1,5 +1,5 @@
 """
-AI-PEN 录音笔蓝牙管理工具 - 常量与配色
+AINote 录音笔蓝牙管理工具 - 常量与配色
 """
 
 import os
@@ -13,10 +13,18 @@ UUID_FFE2 = "0000ffe2-0000-1000-8000-00805f9b34fb"
 FRAME_HEADER = 0x5A
 TIMEOUT_SEC = 10.0
 FILE_FORMAT = {0x00: "MP3", 0x01: "WAV", 0x02: "OPUSv1", 0x03: "OPUSv2"}
+STORAGE_CAPACITY = {0: "1GB", 1: "2GB", 2: "4GB", 3: "8GB", 4: "16GB", 5: "32GB", 6: "64GB"}
+
+# fmt_code → 每包音频数据大小（字节），对应固件 MP3_DATA_LEN
+DATA_SIZE_MAP = {0x00: 320, 0x01: 497, 0x02: 240, 0x03: 288}
+
+# 完整音频包大小列表 = data + 6B帧头 + 2B CRC16（用于粘包解析）
+def audio_packet_sizes() -> list:
+    return sorted({v + 6 + 2 for v in DATA_SIZE_MAP.values()})
 
 # ── 应用信息 ────────────────────────────────────────────────
-APP_NAME = "AI-PEN BLE Manager"
-APP_VERSION = "v1.1.5"
+APP_NAME = "AINote BLE Manager"
+APP_VERSION = "v1.2.0"
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".ai_pen_gui.json")
 
 # ── 配色方案 ────────────────────────────────────────────────

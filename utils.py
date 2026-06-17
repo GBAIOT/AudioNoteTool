@@ -1,11 +1,11 @@
 """
-AI-PEN 录音笔蓝牙管理工具 - 协议工具函数
+AINote 录音笔蓝牙管理工具 - 协议工具函数
 """
 
 import struct
 from typing import Optional, Dict, List
 
-from .constants import FRAME_HEADER
+from .constants import FRAME_HEADER, DATA_SIZE_MAP, audio_packet_sizes
 
 
 # ── CRC16 ────────────────────────────────────────────────────
@@ -92,7 +92,7 @@ def _extract_audio_frames_from_buffer(data: bytes) -> List[Dict]:
             break
         header = remaining[:3]
         pkt_no = (remaining[3] << 16) | (remaining[4] << 8) | remaining[5]
-        candidate_lengths = [248, 296, 328, 505]
+        candidate_lengths = audio_packet_sizes()
         parsed = False
         for total_len in candidate_lengths:
             if len(remaining) < total_len:
@@ -114,6 +114,33 @@ def _extract_audio_frames_from_buffer(data: bytes) -> List[Dict]:
         if not parsed:
             offset = frame_start + 3
     return valid_frames
+
+
+# ── WAV 文件头 ────────────────────────────────────────────────
+# 录音笔 PCM 参数：16KHz / 16bit / 单声道
+WAV_SAMPLE_RATE = 16000
+WAV_BITS_PER_SAMPLE = 16
+WAV_CHANNELS = 1
+WAV_BYTE_RATE = WAV_SAMPLE_RATE * WAV_CHANNELS * WAV_BITS_PER_SAMPLE // 8
+WAV_BLOCK_ALIGN = WAV_CHANNELS * WAV_BITS_PER_SAMPLE // 8
+
+
+def build_wav_header(data_size: int) -> bytes:
+    """生成标准 44 字节 PCM WAV 文件头"""
+    header = b"RIFF"
+    header += struct.pack("<I", 36 + data_size)  # 文件总大小 - 8
+    header += b"WAVE"
+    header += b"fmt "
+    header += struct.pack("<I", 16)                # fmt chunk 大小
+    header += struct.pack("<H", 1)                 # PCM 格式
+    header += struct.pack("<H", WAV_CHANNELS)      # 声道数
+    header += struct.pack("<I", WAV_SAMPLE_RATE)   # 采样率
+    header += struct.pack("<I", WAV_BYTE_RATE)     # 字节率
+    header += struct.pack("<H", WAV_BLOCK_ALIGN)   # 块对齐
+    header += struct.pack("<H", WAV_BITS_PER_SAMPLE)  # 位深
+    header += b"data"
+    header += struct.pack("<I", data_size)         # 数据大小
+    return header
 
 
 # ── 格式化 ────────────────────────────────────────────────────

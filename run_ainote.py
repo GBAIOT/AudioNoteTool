@@ -1,5 +1,5 @@
 """
-AI-PEN BLE Manager — PyInstaller 入口脚本
+AINote BLE Manager — PyInstaller 入口脚本
 避免 __main__.py 相对导入在打包后失效的问题。
 
 用法：python run_ainote.py

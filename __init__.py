@@ -1,5 +1,5 @@
 """
-AI-PEN 录音笔蓝牙管理工具
+AINote 录音笔蓝牙管理工具
 """
 
 import sys

@@ -1,14 +1,14 @@
 """
-AI-PEN 录音笔蓝牙管理工具 - BLE 协议实现
+AINote 录音笔蓝牙管理工具 - BLE 协议实现
 """
 
 import os, sys, struct, time, datetime, asyncio
-from typing import Optional, List, Dict, Tuple, Callable
+from typing import Optional, List, Dict
 
 from bleak import BleakClient
 from bleak.backends.characteristic import BleakGATTCharacteristic
 
-from .constants import UUID_FFF1, UUID_FFE1, UUID_FFE2, FRAME_HEADER, TIMEOUT_SEC, FILE_FORMAT
+from .constants import UUID_FFF1, UUID_FFE1, UUID_FFE2, FRAME_HEADER, TIMEOUT_SEC, FILE_FORMAT, STORAGE_CAPACITY
 from .utils import crc16, build_frame, parse_std_frame, parse_audio_frame, _extract_audio_frames_from_buffer, fmt_size
 
 
@@ -46,22 +46,11 @@ class AIPenProtocol:
         # 应答队列
         self._resp_queue: asyncio.Queue = asyncio.Queue()  # FFF2 + FFE2 控制应答
         self._stream_queue: asyncio.Queue = asyncio.Queue()  # FFE2 音频数据包
-        # FFF2 通知分发器：各模块通过 register/unregister 订阅应答数据
-        self._response_handlers: Dict[str, Callable[[bytes], None]] = {}
 
         self._connected = False
 
     def _log(self, msg: str, level: str = "info"):
         self.worker.log_msg.emit(msg, level)
-
-    # ─── FFF2 通知分发器 ──────────────────────────────────────
-    def register_response_handler(self, name: str, callback: Callable[[bytes], None]):
-        """注册一个 FFF2 应答 handler，name 用于后续注销。"""
-        self._response_handlers[name] = callback
-
-    def unregister_response_handler(self, name: str):
-        """注销指定名称的 FFF2 应答 handler。"""
-        self._response_handlers.pop(name, None)
 
     # ─── 连接 ────────────────────────────────────────────────
     async def connect(self, device) -> bool:
@@ -183,8 +172,16 @@ class AIPenProtocol:
 
     def _on_disconnect(self, _):
         self._connected = False
-        self.worker.disconnected.emit()
-        self._log("⚠️  设备已断开", "warn")
+        # 守卫：只有当前协议实例仍是 worker 的活跃引用时，才通知 UI 层并清理
+        # 防止重连后旧协议的断开回调误触发 disconnected 信号导致状态脱节
+        if self.worker._client is self:
+            self.worker._client = None
+            self.worker._current_device = None
+            self.worker._streaming = False  # 关闭实时流标志，防止流残留
+            self.worker.disconnected.emit()
+            self._log("⚠️  设备已断开", "warn")
+        else:
+            self._log("🔇 忽略过期协议的断开回调（更早的会话已断开）", "info")
 
     # ─── GATT 服务发现 ────────────────────────────────────────
     async def _discover(self):
@@ -244,16 +241,10 @@ class AIPenProtocol:
 
     # ─── 通知回调 ─────────────────────────────────────────────
     def _on_response(self, _, data: bytearray):
-        """FFF2（及其他控制特征）应答 → _resp_queue + 分发至所有注册 handler"""
+        """FFF2（及其他控制特征）应答 → _resp_queue"""
         raw = bytes(data)
         self._log(f"← RX FFF2 [{len(raw)}B] {raw.hex().upper()}", "rx")
         self._resp_queue.put_nowait(raw)
-        # 分发至已注册的响应 handler（如 mcu_ota）
-        for handler in list(self._response_handlers.values()):
-            try:
-                handler(raw)
-            except Exception:
-                pass  # 单个 handler 异常不影响其他 handler 和主流程
 
     def _on_ffe2(self, _, data: bytearray):
         """
@@ -403,10 +394,6 @@ class AIPenProtocol:
         r = await self.send_command(0x01)
         info["battery"] = r.get("params", b"")[0] if r and r.get("params") else None
 
-        r = await self.send_command(0x09)
-        p = r.get("params", b"") if r else b""
-        info["version"] = p.decode("utf-8", errors="replace").strip("\x00") if p else None
-
         r = await self.send_command(0x14)
         p = r.get("params", b"") if r else b""
         if len(p) >= 18:
@@ -415,9 +402,28 @@ class AIPenProtocol:
             info["fmt_code"] = p[16]
             info["realtime_asr"] = bool(p[17]) if len(p) > 17 else False
 
-        r = await self.send_command(0x0F)
+        r = await self.send_command(0x16)
         p = r.get("params", b"") if r else b""
-        info["storage"] = p[1] if len(p) >= 2 else None
+        if len(p) >= 6:
+            info["wifi_mac"] = ":".join(f"{b:02X}" for b in reversed(p[:6]))
+
+        r = await self.send_command(0x17)
+        p = r.get("params", b"") if r else b""
+        if len(p) >= 2:
+            cap_code = p[0]
+            used_pct = p[1]
+            info["storage_capacity"] = STORAGE_CAPACITY.get(cap_code, f"{cap_code}")
+            info["storage_used_pct"] = used_pct
+
+        # 0x15 双组件版本查询：type=1 → PY32(MCU), type=2 → AI7194T(DSP)
+        # 各返回 3 字节：MAJ, MIN, PAT
+        for ver_type, key in [(1, "mcu_version"), (2, "dsp_version")]:
+            r = await self.send_command(0x15, bytes([ver_type]))
+            p = r.get("params", b"") if r else b""
+            if len(p) >= 4:
+                info[key] = f"{p[1]}.{p[2]:02d}.{p[3]:02d}"
+            else:
+                info[key] = "未获取到"
 
         info["mtu"] = getattr(self, "_mtu_size", self.client.mtu_size if hasattr(self.client, "mtu_size") else 23)
 
@@ -441,11 +447,15 @@ class AIPenProtocol:
         raw_all, got_done = b"", False
         deadline = asyncio.get_event_loop().time() + TIMEOUT_SEC
         last_chunk_t = asyncio.get_event_loop().time()
+        first_chunk = True
 
         while asyncio.get_event_loop().time() < deadline:
             remain = deadline - asyncio.get_event_loop().time()
             try:
-                chunk = await asyncio.wait_for(self._resp_queue.get(), timeout=min(remain, 3.0))
+                # 首包等待 1.5s，后续包等待 3s
+                chunk_timeout = 1.5 if first_chunk else min(remain, 3.0)
+                chunk = await asyncio.wait_for(self._resp_queue.get(), timeout=chunk_timeout)
+                first_chunk = False
                 last_chunk_t = asyncio.get_event_loop().time()
             except asyncio.TimeoutError:
                 if raw_all and (asyncio.get_event_loop().time() - last_chunk_t) >= 5.0:
@@ -643,6 +653,8 @@ class AIPenProtocol:
                 break
 
         if not raw_chunks:
+            self._log("❌ 未收到任何有效音频数据包。请检查："
+                      "① 设备是否处于可传输状态 ② 文件名是否正确 ③ 音频格式是否匹配", "err")
             return None
 
         audio_bytes = b"".join(raw_chunks[k] for k in sorted(raw_chunks))
@@ -659,20 +671,20 @@ class AIPenProtocol:
 
     async def delete_file(self, filename: str) -> bool:
         params = filename.encode("ascii") + bytes([0x00, 0x00, 0x00, 0x00])
-        r = await self.send_command(0x85, params)
+        r = await self.send_command(0x92, params)
         p = r.get("params", b"") if r else b""
         return len(p) >= 1 and p[0] == 0x01
 
     async def clear_all_files(self) -> bool:
-        r = await self.send_command(0x12)
+        r = await self.send_command(0x9A)
         return bool(r and r.get("params") and r["params"][0] == 0x01)
 
     async def reset_device(self) -> bool:
-        r = await self.send_command(0x10)
+        r = await self.send_command(0x86)
         return bool(r and r.get("params") and r["params"][0] == 0x01)
 
     async def power_off(self):
-        await self.send_command(0x11)
+        await self.send_command(0x85)
 
     # ─── WiFi ─────────────────────────────────────────────────
     async def get_wifi_info(self) -> Dict:
@@ -819,44 +831,56 @@ class AIPenProtocol:
             info["enabled"] = bool(p[17])
         return info
 
-    # ─── OTA 升级（0x88/0x89/0x90 命令）────────────────────────
+    # ─── OTA 升级（0x15/0x89/0x90 命令）────────────────────────
     async def query_firmware_version(self) -> Dict:
-        r = await self.send_command(0x88, bytes([0x00]), timeout=8.0)
+        r = await self.send_command(0x15, bytes([0x01]), timeout=8.0)  # type=1: PY32
         p = r.get("params", b"") if r else b""
-        info = {"success": False, "versions": ""}
-        if len(p) >= 2:
-            info["success"] = p[1] == 0x00
-            if len(p) > 2:
-                try:
-                    info["versions"] = p[2:].decode("ascii", errors="replace").strip("\x00")
-                except Exception:
-                    info["versions"] = p[2:].hex()
+        info = {"success": False, "version_str": "", "major": 0, "minor": 0, "patch": 0}
+        if len(p) >= 4:
+            # 0x15 应答: 5A 07 15 type MAJ MIN PAT CRC
+            # parse_std_frame 返回 params = [type, MAJ, MIN, PAT]
+            info["success"] = p[0] == 0x01  # type should be PY32(1)
+            info["major"] = p[1]
+            info["minor"] = p[2]
+            info["patch"] = p[3]
+            info["version_str"] = f"v{p[1]}.{p[2]:02d}.{p[3]:02d}"
         return info
 
     async def query_dsp_version(self) -> Dict:
-        """
-        查询 DSP 固件版本（旧固件使用 0x09 命令，向后兼容）
+        """查询 DSP 固件版本。
         
-        协议参考：录音笔蓝牙通信协议.md §4.7 (0x09) 软件版本读取命令
-        旧固件仅支持此命令，返回 3 字节 ASCII 版本如 "206" = v2.06。
-        新固件应使用 0x15（双组件版本读取命令）。
+        优先使用 0x15 type=2（新固件，3 字节 MAJ.MIN.PAT 二进制），
+        回退到 0x09（旧固件 DSP，如 "206" → v2.06）。
         """
-        r = await self.send_command(0x09, timeout=8.0)
+        # 尝试 0x15 type=2 (AI7194T DSP)
+        r = await self.send_command(0x15, bytes([0x02]), timeout=8.0)
         p = r.get("params", b"") if r else b""
-        info = {"success": False, "versions": ""}
+        info = {"success": False, "version_str": "", "major": 0, "minor": 0, "patch": 0}
+        if len(p) >= 4 and p[0] == 0x02:
+            # 0x15 type=2 应答: 5A 07 15 type MAJ MIN PAT CRC
+            info["success"] = True
+            info["major"] = p[1]
+            info["minor"] = p[2]
+            info["patch"] = p[3]
+            info["version_str"] = f"v{p[1]}.{p[2]:02d}.{p[3]:02d}"
+            return info
+
+        # 回退到 0x09（旧固件 DSP，返回 ASCII 如 "206"）
+        r = await self.send_command(0x09, timeout=6.0)
+        p = r.get("params", b"") if r else b""
         if p:
-            try:
-                ver = p.decode("utf-8", errors="replace").strip("\x00")
-                if len(ver) >= 3 and ver.isdigit():
-                    major = ver[0]
-                    minor = ver[1:]
-                    info["versions"] = f"v{major}.{minor}"
+            raw = p.decode("utf-8", errors="replace").strip("\x00").strip()
+            if raw:
+                try:
+                    ver_num = int(raw)
                     info["success"] = True
-                elif ver:
-                    info["versions"] = ver
+                    info["major"] = ver_num // 100
+                    info["minor"] = (ver_num % 100) // 10
+                    info["patch"] = ver_num % 10
+                    info["version_str"] = f"v{info['major']}.{info['minor']:02d}.{info['patch']:02d}"
+                except ValueError:
+                    info["version_str"] = raw
                     info["success"] = True
-            except Exception:
-                pass
         return info
 
     async def ota_upgrade_bluetooth(self, firmware_path: str, progress_cb=None) -> bool:
@@ -872,23 +896,66 @@ class AIPenProtocol:
             if progress_cb:
                 progress_cb(0, total_chunks + 2, "准备发送文件头包...")
 
-            header_params = bytes([0x01]) + struct.pack("<I", file_size)
-            r = await self.send_command(0x89, header_params, timeout=10.0)
-            p = r.get("params", b"") if r else b""
-            if not (len(p) >= 3 and p[0] == 0x00 and p[2] == 0x00):
-                self._log(f"❌ 文件头包应答失败: {p.hex() if p else 'None'}", "err")
+            # 自定义 0x89 OTA 帧构建函数
+            def _ota_frame(pkt_type: int, params: bytes = b"") -> bytes:
+                """0x89 数据帧：data[1]=pkt_type(0x08/0xF5/0x03) 而非长度"""
+                body = bytes([pkt_type, 0x89]) + params
+                return bytes([0x5A]) + body + struct.pack("<H", crc16(body))
+
+            def _write_raw(data: bytes):
+                return self._write_fff1(data)
+
+            # 文件头包 (pkt_type=0x08)
+            header_params = bytes([2]) + struct.pack("<I", file_size)  # component_type=2(PY32), size LE
+            frame = _ota_frame(0x08, header_params)
+            if not await _write_raw(frame):
+                return False
+            deadline = asyncio.get_event_loop().time() + 10.0
+            r = None
+            while asyncio.get_event_loop().time() < deadline:
+                try:
+                    chunk = await asyncio.wait_for(self._resp_queue.get(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    break
+                result = parse_std_frame(chunk)
+                if result and result["cmd"] == 0x89:
+                    r = result
+                    break
+            if not r:
+                self._log("❌ 文件头包超时无应答", "err")
+                return False
+            p = r.get("params", b"")
+            if not p or p[0] != 0x01:
+                self._log(f"❌ 文件头包被拒绝: {p.hex() if p else 'None'}", "err")
                 return False
             self._log("✅ 文件头包确认", "ok")
 
+            # 数据包 (pkt_type=0xF5)
             with open(firmware_path, "rb") as f:
                 for idx in range(total_chunks):
                     chunk = f.read(CHUNK_SIZE)
                     if len(chunk) < CHUNK_SIZE:
                         chunk = chunk + bytes(CHUNK_SIZE - len(chunk))
                     data_params = struct.pack("<H", idx) + chunk
-                    r = await self.send_command(0x89, data_params, timeout=10.0)
-                    p = r.get("params", b"") if r else b""
-                    if not (len(p) >= 3 and p[0] == 0x01 and p[2] == 0x00):
+                    frame = _ota_frame(0xF5, data_params)
+                    if not await _write_raw(frame):
+                        return False
+                    deadline = asyncio.get_event_loop().time() + 10.0
+                    r = None
+                    while asyncio.get_event_loop().time() < deadline:
+                        try:
+                            chunk = await asyncio.wait_for(self._resp_queue.get(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            break
+                        result = parse_std_frame(chunk)
+                        if result and result["cmd"] == 0x89:
+                            r = result
+                            break
+                    if not r:
+                        self._log(f"❌ 数据包 #{idx} 超时无应答", "err")
+                        return False
+                    p = r.get("params", b"")
+                    if not p or p[0] != 0x01:
                         self._log(f"❌ 数据包 #{idx} 失败: {p.hex() if p else 'None'}", "err")
                         return False
                     if progress_cb:
@@ -900,54 +967,44 @@ class AIPenProtocol:
 
             self._log(f"✅ 全部 {total_chunks} 包发送完毕", "ok")
 
-            r = await self.send_command(0x89, b"", timeout=10.0)
-            p = r.get("params", b"") if r else b""
-            if not (len(p) >= 3 and p[0] == 0x02 and p[2] == 0x00):
-                self._log(f"❌ 文件尾包应答失败: {p.hex() if p else 'None'}", "err")
+            # 文件尾包 (pkt_type=0x03)
+            frame = _ota_frame(0x03)
+            if not await _write_raw(frame):
                 return False
-            self._log("✅ 文件尾包确认", "ok")
+            deadline = asyncio.get_event_loop().time() + 10.0
+            r = None
+            while asyncio.get_event_loop().time() < deadline:
+                try:
+                    chunk = await asyncio.wait_for(self._resp_queue.get(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    break
+                result = parse_std_frame(chunk)
+                if result and result["cmd"] == 0x89:
+                    r = result
+                    break
+            if r:
+                p = r.get("params", b"")
+                if p and p[0] == 0x01:
+                    self._log("✅ 文件尾包确认", "ok")
+                else:
+                    self._log(f"⚠️ 文件尾包异常: {p.hex() if p else 'None'}", "warn")
+            else:
+                self._log("⚠️ 文件尾包无应答", "warn")
 
             if progress_cb:
                 progress_cb(total_chunks + 1, total_chunks + 2, "发送启动升级命令...")
 
-            ota_params = (
-                bytes([0xAA, 0x01])          # OTA_WIFI(0xAA) + component_mask bit0=AI7194T
-                + struct.pack(">I", file_size)
-                + struct.pack("<H", file_crc)
-            )
-            # 0x90响应由DSP Ota_Ack发出，其GetCRC16算法与工具crc16不同，需手动读响应绕过CRC
-            frame = build_frame(0x90, ota_params)
-            while not self._resp_queue.empty():
-                self._resp_queue.get_nowait()
-            if not await self._write(frame):
-                self._log("❌ 0x90 发送失败", "err")
-                return False
-            ok = False
-            deadline = asyncio.get_event_loop().time() + 90.0
-            while asyncio.get_event_loop().time() < deadline:
-                remain = deadline - asyncio.get_event_loop().time()
-                if remain <= 0:
-                    break
-                try:
-                    chunk = await asyncio.wait_for(self._resp_queue.get(), timeout=min(remain, 1.0))
-                except asyncio.TimeoutError:
-                    continue
-                if not chunk or len(chunk) < 5 or chunk[0] != 0x5A:
-                    continue
-                p_len = chunk[1]
-                p_total = 2 + p_len
-                if len(chunk) < p_total:
-                    continue
-                if chunk[2] == 0x90 and p_len >= 4:
-                    ok = chunk[3] == 0x00
-                    self._log(f"{'✅' if ok else '❌'} 0x90 响应: status=0x{chunk[3]:02X}", "ok" if ok else "err")
-                    break
+            # 0x90 启动 OTA (标准帧格式)
+            ota_params = bytes([0x03])  # 组件掩码: bit0=AI7194T, bit1=PY32
+            r = await self.send_command(0x90, ota_params, timeout=15.0)
+            p = r.get("params", b"") if r else b""
+            ok = len(p) >= 1 and p[0] == 0x00
             if ok:
                 self._log("✅ OTA 升级命令确认，设备将重启", "ok")
                 if progress_cb:
                     progress_cb(total_chunks + 2, total_chunks + 2, "升级成功，等待设备重启...")
             else:
-                self._log("❌ 0x90 启动OTA失败", "err")
+                self._log(f"❌ 0x90 启动OTA失败: {p.hex() if p else 'None'}", "err")
             return ok
 
         except Exception as e:

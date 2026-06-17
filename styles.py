@@ -1,5 +1,5 @@
 """
-AI-PEN 录音笔蓝牙管理工具 - Qt 样式辅助函数
+AINote 录音笔蓝牙管理工具 - Qt 样式辅助函数
 """
 
 from .constants import COLORS
@@ -95,6 +95,7 @@ def table_style():
         border-radius: 8px;
         gridline-color: {COLORS['border']};
         font-size: 12px;
+        alternate-background-color: #32324a;
     }}
     QHeaderView::section {{
         background-color: {COLORS['bg_panel']};

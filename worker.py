@@ -1,5 +1,5 @@
 """
-AI-PEN 录音笔蓝牙管理工具 - BLE Worker
+AINote 录音笔蓝牙管理工具 - BLE Worker
 """
 
 import os, asyncio, datetime, struct, platform
@@ -10,8 +10,8 @@ from PyQt6.QtWidgets import QMessageBox
 
 from bleak import BleakScanner
 
-from .constants import UUID_FFF1, UUID_FFE1, UUID_FFE2, FILE_FORMAT
-from .utils import crc16, build_frame, fmt_size
+from .constants import UUID_FFF1, UUID_FFE1, UUID_FFE2, FILE_FORMAT, DATA_SIZE_MAP
+from .utils import fmt_size, crc16, build_frame
 from .protocol import AIPenProtocol
 
 
@@ -42,6 +42,7 @@ class BleWorker(QObject):
     disconnected = pyqtSignal()
     device_info = pyqtSignal(dict)
     file_list_ready = pyqtSignal(list)
+    clear_done = pyqtSignal(bool)
     download_progress = pyqtSignal(int, int)
     download_done = pyqtSignal(str, float)
     download_error = pyqtSignal(str)
@@ -198,31 +199,40 @@ class BleWorker(QObject):
     # ── 内部异步实现 ─────────────────────────────────
     async def _scan(self, duration: float, name_filter: str, show_all: bool):
         self._scanning = True
-        self.log_msg.emit(f"🔍 开始扫描 (时长 {duration:.0f}s, 过滤: '{name_filter or '无'}')", "info")
+        self.log_msg.emit(f"🔍 开始扫描 (时长 {duration:.0f}s, 过滤: '{name_filter or '无'})", "info")
         self.status_msg.emit("正在扫描蓝牙设备...")
-        seen: Set[str] = set()
 
         def cb(device, adv):
             if not self._scanning:
                 return
             addr = device.address
-            if addr in seen:
-                return
-            seen.add(addr)
             name = device.name or adv.local_name or "Unknown"
             rssi = adv.rssi if adv.rssi else getattr(device, "rssi", -100)
+            mfg_data = adv.manufacturer_data
+            # 捕获完整广播/扫描应答数据
+            info = {
+                "device": device,
+                "name": name,
+                "address": addr,
+                "rssi": rssi or -100,
+                "mfg_data": mfg_data,
+                "service_data": adv.service_data,
+                "service_uuids": adv.service_uuids,
+                "tx_power": adv.tx_power,
+                "local_name": adv.local_name,
+            }
             match = True
             if name_filter and not show_all:
                 match = name_filter.lower() in name.lower()
             elif not show_all and name_filter == "":
                 match = True
             if match:
-                info = {"device": device, "name": name, "address": addr, "rssi": rssi or -100}
+                mfg_len = {k: len(v) for k, v in mfg_data.items()} if mfg_data else {}
                 self.device_found.emit(info)
-                self.log_msg.emit(f"  发现: {name} [{addr}] RSSI={rssi}", "rx")
+                self.log_msg.emit(f"  发现: {name} [{addr}] RSSI={rssi} | Mfg: {mfg_len} | SvcData: {list(adv.service_data.keys()) if adv.service_data else '--'}", "rx")
 
         try:
-            async with BleakScanner(cb):
+            async with BleakScanner(cb, scanning_mode="active"):
                 end_t = asyncio.get_event_loop().time() + duration
                 while self._scanning and asyncio.get_event_loop().time() < end_t:
                     await asyncio.sleep(0.2)
@@ -231,7 +241,7 @@ class BleWorker(QObject):
 
         self._scanning = False
         self.scan_finished.emit()
-        self.log_msg.emit(f"✅ 扫描完成，共发现 {len(seen)} 台设备", "ok")
+        self.log_msg.emit(f"✅ 扫描完成", "ok")
         self.status_msg.emit("扫描完成")
 
     async def _connect(self, device):
@@ -249,10 +259,12 @@ class BleWorker(QObject):
             self.status_msg.emit("连接失败")
 
     async def _disconnect(self):
-        if self._client:
-            await self._client.disconnect()
-            self._client = None
+        # 先清理引用，让 protocol._on_disconnect 守卫判断失效，避免双重信号
+        proto = self._client
+        self._client = None
         self._current_device = None
+        if proto:
+            await proto.disconnect()
         self.disconnected.emit()
         self.status_msg.emit("已断开连接")
 
@@ -345,6 +357,7 @@ class BleWorker(QObject):
         self.log_msg.emit("🗑️  清空所有录音文件...", "warn")
         ok = await self._client.clear_all_files()
         self.log_msg.emit(f"{'✅' if ok else '❌'} 清空{'成功' if ok else '失败'}", "ok" if ok else "err")
+        self.clear_done.emit(ok)
 
     # ── 录音控制 ─────────────────────────────────────────────────
     async def _start_recording(self):
@@ -424,7 +437,7 @@ class BleWorker(QObject):
 
         info = await self._client.get_all_info()
         fmt_code = info.get("fmt_code", 0x03)
-        data_size = 240 if fmt_code == 0x02 else 288
+        data_size = DATA_SIZE_MAP.get(fmt_code, 288)
 
         result = await self._client.start_recording()
         if not result.get("ok"):
@@ -542,21 +555,87 @@ class BleWorker(QObject):
         if not self._client:
             return
         info = await self._client.query_firmware_version()
-        ver = info.get("versions", "") or "查询超时（设备不支持 0x88 命令）"
-        self.log_msg.emit(f"📟 固件版本: {ver}", "warn" if ver.startswith("查询超时") else "info")
+        ver = info.get("version_str", "") or "查询超时（设备不支持 0x15 命令）"
+        self.log_msg.emit(f"📟 MCU 固件版本: {ver}", "warn" if ver.startswith("查询超时") else "info")
         self.transcription_status.emit({"_fw_version": ver})
 
     async def _query_dsp_version(self):
         if not self._client:
             return
         info = await self._client.query_dsp_version()
-        ver = info.get("versions", "") or "查询失败"
+        ver = info.get("version_str", "") or "查询失败"
         self.log_msg.emit(f"📟 DSP 固件版本: {ver}", "info")
         self.transcription_status.emit({"_dsp_version": ver})
 
     async def _start_ota_bluetooth(self, firmware_path: str):
         self.log_msg.emit("⚠️  当前固件版本不支持蓝牙OTA升级，请使用WiFi方式", "warn")
         self.ota_completed.emit(False, "当前固件不支持蓝牙OTA，请使用WiFi升级")
+
+    async def _auto_connect_wifi(self, ssid: str, password: str):
+        try:
+            if platform.system().lower() == "darwin":
+                return await self._auto_connect_wifi_macos(ssid, password)
+
+            import pywifi
+            from pywifi import const
+
+            self.log_msg.emit("   🔄 初始化WiFi模块...", "info")
+            wifi = pywifi.PyWiFi()
+            ifaces = wifi.interfaces()
+            if not ifaces:
+                self.log_msg.emit("   ❌ 未检测到无线网卡", "err")
+                self.log_msg.emit("   💡 提示：请以管理员身份运行此程序", "warn")
+                self.wifi_connected.emit(False, "未检测到无线网卡")
+                return False
+            iface = ifaces[0]
+            self.log_msg.emit(f"   📡 使用网卡: {iface.name()}", "info")
+            iface.disconnect()
+            await asyncio.sleep(1)
+            profile = pywifi.Profile()
+            profile.ssid = ssid
+            profile.auth = const.AUTH_ALG_OPEN
+            profile.akm.append(const.AKM_TYPE_WPA2PSK)
+            profile.cipher = const.CIPHER_TYPE_CCMP
+            profile.key = password
+            iface.remove_all_network_profiles()
+            tmp_profile = iface.add_network_profile(profile)
+            iface.connect(tmp_profile)
+            connected = False
+            for i in range(30):
+                await asyncio.sleep(1)
+                if iface.status() == const.IFACE_CONNECTED:
+                    connected = True
+                    self.log_msg.emit("   ✅ WiFi连接成功！", "ok")
+                    break
+                if i % 5 == 0 and i > 0:
+                    self.log_msg.emit(f"   ⏳ 等待连接... ({i}s)", "info")
+            if not connected:
+                self.log_msg.emit("   ❌ WiFi连接超时", "err")
+                self.wifi_connected.emit(False, "连接超时")
+                return False
+            self.log_msg.emit("   ⏳ 等待设备分配IP...", "info")
+            await asyncio.sleep(2)
+            self.log_msg.emit("📡 步骤4/6: 获取FTP连接信息...", "info")
+            if self._client:
+                ftp_info = await self._client.get_wifi_info()
+                ftp_ip = ftp_info.get("ftp_ip", "--")
+                if ftp_ip and ftp_ip != "--":
+                    self.log_msg.emit(f"✅ FTP信息获取成功: {ftp_ip}", "ok")
+                    self.wifi_ftp_ready.emit(ftp_info)
+                else:
+                    self.log_msg.emit("❌ FTP信息获取失败，IP为空", "err")
+                    self.wifi_connected.emit(False, "FTP信息获取失败")
+            return True
+        except ImportError:
+            self.log_msg.emit("   ❌ pywifi 依赖缺失，请安装: pip install pywifi comtypes", "err")
+            self.wifi_connected.emit(False, "缺少pywifi库")
+            return False
+        except Exception as e:
+            self.log_msg.emit(f"   ❌ 自动连接失败: {e}", "err")
+            import traceback
+            self.log_msg.emit(f"   详细错误: {traceback.format_exc()}", "err")
+            self.wifi_connected.emit(False, str(e))
+            return False
 
     async def _run_system_cmd(self, *args: str) -> Tuple[int, str, str]:
         proc = await asyncio.create_subprocess_exec(
@@ -790,63 +869,8 @@ class BleWorker(QObject):
         self.log_msg.emit("   ⚠️ 未检测到WiFi连接，继续升级流程...", "warn")
         return True
 
-    async def _auto_connect_wifi_pywifi(
-        self, ssid: str, password: str, *, notify_failure: bool = True
-    ) -> bool:
-        import pywifi
-        from pywifi import const
-
-        self.log_msg.emit("   🔄 初始化WiFi模块...", "info")
-        wifi = pywifi.PyWiFi()
-        ifaces = wifi.interfaces()
-        if not ifaces:
-            self.log_msg.emit("   ❌ 未检测到无线网卡", "err")
-            self.log_msg.emit("   💡 提示：请以管理员身份运行此程序", "warn")
-            if notify_failure:
-                self.wifi_connected.emit(False, "未检测到无线网卡")
-            return False
-        iface = ifaces[0]
-        self.log_msg.emit(f"   📡 使用网卡: {iface.name()}", "info")
-        iface.disconnect()
-        await asyncio.sleep(1)
-        profile = pywifi.Profile()
-        profile.ssid = ssid
-        profile.auth = const.AUTH_ALG_OPEN
-        profile.akm.append(const.AKM_TYPE_WPA2PSK)
-        profile.cipher = const.CIPHER_TYPE_CCMP
-        profile.key = password
-        iface.remove_all_network_profiles()
-        tmp_profile = iface.add_network_profile(profile)
-        iface.connect(tmp_profile)
-
-        async def is_connected(_target_ssid: str) -> bool:
-            return iface.status() == const.IFACE_CONNECTED
-
-        if not await self._wait_wifi_connected(ssid, is_connected, notify_failure=notify_failure):
-            return False
-        return await self._fetch_wifi_ftp_info(notify_failure=notify_failure)
-
-    async def _auto_connect_wifi(self, ssid: str, password: str, *, notify_failure: bool = True):
-        try:
-            if platform.system().lower() == "darwin":
-                return await self._auto_connect_wifi_macos(ssid, password, notify_failure=notify_failure)
-            return await self._auto_connect_wifi_pywifi(ssid, password, notify_failure=notify_failure)
-        except ImportError:
-            self.log_msg.emit("   ❌ pywifi 依赖缺失，请安装: pip install pywifi comtypes", "err")
-            if notify_failure:
-                self.wifi_connected.emit(False, "缺少pywifi库")
-            return False
-        except Exception as e:
-            self.log_msg.emit(f"   ❌ 自动连接失败: {e}", "err")
-            import traceback
-            self.log_msg.emit(f"   详细错误: {traceback.format_exc()}", "err")
-            if notify_failure:
-                self.wifi_connected.emit(False, str(e))
-            return False
-
     async def _start_ota_wifi(self, firmware_path: str, ftp_info: dict):
         import ftplib
-        import time
 
         self.log_msg.emit(f"🔄 开始WiFi OTA: {os.path.basename(firmware_path)}", "info")
         self.status_msg.emit("正在进行WiFi OTA升级...")
@@ -886,7 +910,7 @@ class BleWorker(QObject):
         self.log_msg.emit("🔗 步骤3/9: 正在尝试自动连接WiFi热点...", "info")
         self.status_msg.emit("正在自动连接WiFi...")
         self.ota_progress.emit(18, 100, "正在自动连接WiFi...")
-        auto_connect_success = await self._auto_connect_wifi(ssid, wifi_password, notify_failure=False)
+        auto_connect_success = await self._auto_connect_wifi(ssid, wifi_password)
 
         if not auto_connect_success:
             if platform.system().lower() == "darwin":
@@ -959,14 +983,16 @@ class BleWorker(QObject):
                 fw_data = f.read()
             file_crc = crc16(fw_data)
 
+            # OTA_WIFI(0xAA) + mask=1 (AI7194T录音固件) + size BE + CRC16 LE
             ota_params = (
-                bytes([0xAA, 0x01])  # OTA_WIFI(0xAA) + mask=1 (AI7194T录音固件)
+                bytes([0xAA, 0x01])
                 + struct.pack(">I", file_size)
                 + struct.pack("<H", file_crc)
             )
 
             if self._client:
-                # 0x90响应由DSP Ota_Ack发出，其GetCRC16算法与工具crc16不同，需手动读响应绕过CRC
+                # 0x90响应由DSP Ota_Ack发出，其GetCRC16算法与工具crc16不同，
+                # 需手动发帧+读响应绕过 CRC 校验
                 frame = build_frame(0x90, ota_params)
                 while not self._client._resp_queue.empty():
                     self._client._resp_queue.get_nowait()
@@ -1016,35 +1042,61 @@ class BleWorker(QObject):
     # ── WiFi FTP ─────────────────────────────────────────────────
     async def _ftp_list_files(self, ftp_info: dict):
         import ftplib
+        ftp = None
         try:
             ftp = ftplib.FTP()
             ftp.connect(ftp_info["ftp_ip"], int(ftp_info.get("ftp_port", 21)), timeout=30)
             ftp.login(ftp_info["ftp_user"], ftp_info.get("ftp_password", ""))
             files = []
-            ftp.dir("-t", files.append)
-            ftp.quit()
+            ftp.dir(files.append)
             parsed = self._parse_ftp_list(files)
             self.ftp_file_list_ready.emit(parsed)
             self.log_msg.emit(f"✅ FTP获取到 {len(parsed)} 个文件", "ok")
         except Exception as e:
             self.log_msg.emit(f"❌ FTP列出文件失败: {e}", "err")
+        finally:
+            if ftp:
+                try:
+                    ftp.close()
+                except:
+                    pass
 
     async def _ftp_download_file(self, filename: str, ftp_info: dict, save_dir: str):
         import ftplib
+        ftp = None
         try:
             ftp = ftplib.FTP()
             ftp.connect(ftp_info["ftp_ip"], int(ftp_info.get("ftp_port", 21)), timeout=30)
             ftp.login(ftp_info["ftp_user"], ftp_info.get("ftp_password", ""))
+            # 获取文件大小
+            try:
+                ftp.voidcmd("TYPE I")
+                resp = ftp.sendcmd(f"SIZE {filename}")
+                total_size = int(resp.split()[-1])
+            except Exception:
+                total_size = 0
             os.makedirs(save_dir, exist_ok=True)
             path = os.path.join(save_dir, filename)
+            received = [0]
+            def _write_cb(data):
+                f.write(data)
+                received[0] += len(data)
+                if total_size > 0 and received[0] % (256 * 1024) == 0:
+                    pct = min(int(received[0] / total_size * 100), 100)
+                    self.log_msg.emit(f"   FTP下载进度: {pct}% ({fmt_size(received[0])}/{fmt_size(total_size)})", "info")
             with open(path, "wb") as f:
-                ftp.retrbinary(f"RETR {filename}", f.write)
-            ftp.quit()
+                ftp.retrbinary(f"RETR {filename}", _write_cb)
             self.ftp_download_done.emit(path, filename)
-            self.log_msg.emit(f"✅ FTP下载成功: {filename}", "ok")
+            self.log_msg.emit(f"✅ FTP下载成功: {filename} ({fmt_size(received[0])})", "ok")
         except Exception as e:
             self.ftp_download_error.emit(str(e), filename)
             self.log_msg.emit(f"❌ FTP下载失败 {filename}: {e}", "err")
+        finally:
+            if ftp:
+                try:
+                    ftp.close()
+                except:
+                    pass
 
     async def _ftp_download_selected(self, files: list, ftp_info: dict, save_dir: str):
         for f in files:
@@ -1052,52 +1104,100 @@ class BleWorker(QObject):
 
     async def _ftp_delete_file(self, filename: str, ftp_info: dict):
         import ftplib
+        ftp = None
         try:
             ftp = ftplib.FTP()
             ftp.connect(ftp_info["ftp_ip"], int(ftp_info.get("ftp_port", 21)), timeout=30)
             ftp.login(ftp_info["ftp_user"], ftp_info.get("ftp_password", ""))
             ftp.delete(filename)
-            ftp.quit()
             self.ftp_delete_done.emit(filename, True)
             self.log_msg.emit(f"✅ FTP删除成功: {filename}", "ok")
         except Exception as e:
             self.ftp_delete_done.emit(filename, False)
             self.log_msg.emit(f"❌ FTP删除失败 {filename}: {e}", "err")
+        finally:
+            if ftp:
+                try:
+                    ftp.close()
+                except:
+                    pass
 
     async def _ftp_clear_all(self, ftp_info: dict):
         import ftplib
+        ftp = None
         try:
             ftp = ftplib.FTP()
             ftp.connect(ftp_info["ftp_ip"], int(ftp_info.get("ftp_port", 21)), timeout=30)
             ftp.login(ftp_info["ftp_user"], ftp_info.get("ftp_password", ""))
-            for name in ftp.nlst():
+            # 用 LIST 获取文件名列表（NLST 在某些嵌入式 FTP 上不支持）
+            raw_lines = []
+            ftp.dir(raw_lines.append)
+            names = []
+            for line in raw_lines:
+                line = line.strip()
+                if not line:
+                    continue
+                parts = line.split()
+                # 从各种 LIST 格式中提取文件名（最后一列通常是文件名）
+                name = parts[-1] if parts else ""
+                if name and name not in (".", ".."):
+                    names.append(name)
+            for name in names:
                 try:
                     ftp.delete(name)
                 except:
                     pass
-            ftp.quit()
             self.ftp_clear_done.emit(True)
-            self.log_msg.emit("✅ FTP已清空所有文件", "ok")
+            self.log_msg.emit(f"✅ FTP已清空 {len(names)} 个文件", "ok")
         except Exception as e:
             self.ftp_clear_done.emit(False)
             self.log_msg.emit(f"❌ FTP清空失败: {e}", "err")
+        finally:
+            if ftp:
+                try:
+                    ftp.close()
+                except:
+                    pass
 
     def _parse_ftp_list(self, raw: list) -> List[Dict]:
         files = []
+        # 尝试多种 FTP 列表格式
         for line in raw:
             line = line.strip()
             if not line:
                 continue
             parts = line.split()
-            if len(parts) < 9:
-                continue
-            try:
-                size = int(parts[4])
-                month = parts[5]
-                day = parts[6]
-                time_or_year = parts[7]
-                name = " ".join(parts[8:])
-                files.append({"name": name, "size": size})
-            except (ValueError, IndexError):
-                continue
+            # 格式1: Unix ls -l (len >= 9)
+            # -rwx------ 1 user group 12345 Jan 15 10:30 REC001.MP3
+            if len(parts) >= 9:
+                try:
+                    size = int(parts[4])
+                    name = " ".join(parts[8:])
+                    files.append({"name": name, "size": size})
+                    continue
+                except (ValueError, IndexError):
+                    pass
+            # 格式2: 嵌入式简单格式 (len == 2)
+            # REC001.MP3 12345 或 12345 REC001.MP3
+            if len(parts) >= 2:
+                try:
+                    # 尝试 "size filename"
+                    size = int(parts[0])
+                    name = " ".join(parts[1:])
+                    files.append({"name": name, "size": size})
+                    continue
+                except (ValueError, IndexError):
+                    pass
+                try:
+                    # 尝试 "filename size"
+                    size = int(parts[-1])
+                    name = " ".join(parts[:-1])
+                    files.append({"name": name, "size": size})
+                    continue
+                except (ValueError, IndexError):
+                    pass
+            # 格式3: 只有文件名，大小未知
+            if parts:
+                name = " ".join(parts)
+                files.append({"name": name, "size": 0})
         return files

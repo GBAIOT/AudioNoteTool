@@ -1,5 +1,5 @@
 """
-AI-PEN 录音笔蓝牙管理工具 - 主窗口
+AINote 录音笔蓝牙管理工具 - 主窗口
 """
 
 import os, datetime, struct
@@ -182,23 +182,18 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(w)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
-        cards = QHBoxLayout()
-        self.card_bat = StatusCard("🔋", "电量", "--", COLORS["success"])
-        self.card_ver = StatusCard("📦", "固件版本", "--", COLORS["accent"])
-        self.card_fmt = StatusCard("🎵", "音频格式", "--", COLORS["accent2"])
-        self.card_storage = StatusCard("💾", "存储剩余", "--", COLORS["warning"])
-        for c in [self.card_bat, self.card_ver, self.card_fmt, self.card_storage]:
-            cards.addWidget(c)
-        layout.addLayout(cards)
         info_group = QGroupBox("设备详细信息")
         info_group.setStyleSheet(group_style())
-        info_grid = QGridLayout(info_group)
-        info_grid.setSpacing(10)
+        info_form = QVBoxLayout(info_group)
+        info_form.setSpacing(6)
         fields = [
             ("device_name", "设备名称", "--"),
-            ("address", "MAC 地址", "--"),
-            ("device_id", "设备 ID", "--"),
-            ("version", "固件版本", "--"),
+            ("device_id", "设备 ID(deviceId)", "--"),
+            ("sn_id", "设备生产序列号(SN)", "--"),
+            ("address", "BLE MAC 地址", "--"),
+            ("wifi_mac", "WiFi MAC 地址", "--"),
+            ("mcu_version", "MCU 版本", "--"),
+            ("dsp_version", "DSP 版本", "--"),
             ("battery", "电池电量", "--"),
             ("storage", "存储", "--"),
             ("audio_fmt", "音频格式", "--"),
@@ -207,16 +202,20 @@ class MainWindow(QMainWindow):
             ("conn_interval", "连接间隙", "--"),
         ]
         self._info_labels = {}
-        for i, (key, label, default) in enumerate(fields):
-            row, col = divmod(i, 2)
+        for key, label, default in fields:
+            row_w = QHBoxLayout()
+            row_w.setSpacing(8)
             lbl = QLabel(f"{label}:")
             lbl.setStyleSheet(f"color: {COLORS['text_muted']}; font-size: 12px;")
+            lbl.setFixedWidth(180)
             val = QLabel(default)
             val.setStyleSheet(f"color: {COLORS['text_main']}; font-size: 12px;")
             val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             self._info_labels[key] = val
-            info_grid.addWidget(lbl, row, col * 2)
-            info_grid.addWidget(val, row, col * 2 + 1)
+            row_w.addWidget(lbl)
+            row_w.addWidget(val)
+            row_w.addStretch()
+            info_form.addLayout(row_w)
         layout.addWidget(info_group)
         btn_row = QHBoxLayout()
         self.btn_refresh_info = QPushButton("🔄  刷新信息")
@@ -457,14 +456,17 @@ class MainWindow(QMainWindow):
         layout.addWidget(warn_lbl)
         ver_group = QGroupBox("设备固件版本")
         ver_group.setStyleSheet(group_style())
-        ver_row = QHBoxLayout(ver_group)
-        self.lbl_fw_version = QLabel("当前固件版本: --")
-        self.lbl_fw_version.setStyleSheet(f"color: {COLORS['text_main']}; font-size: 13px;")
-        self.lbl_fw_version.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.btn_query_fw = QPushButton("🔍  查询版本")
-        self.btn_query_fw.setStyleSheet(btn_style(COLORS["accent"]))
-        ver_row.addWidget(self.lbl_fw_version, 1)
-        ver_row.addWidget(self.btn_query_fw)
+        ver_layout = QVBoxLayout(ver_group)
+        # DSP 版本行（标签 + 查询按钮同行，参考 MCU OTA 布局）
+        ver_row = QHBoxLayout()
+        self.lbl_dsp_version = QLabel("当前 DSP 固件版本: --")
+        self.lbl_dsp_version.setStyleSheet(f"color: {COLORS['text_main']}; font-size: 13px;")
+        self.lbl_dsp_version.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.btn_query_dsp = QPushButton("🔍  查询版本")
+        self.btn_query_dsp.setStyleSheet(btn_style(COLORS["accent"]))
+        ver_row.addWidget(self.lbl_dsp_version, 1)
+        ver_row.addWidget(self.btn_query_dsp)
+        ver_layout.addLayout(ver_row)
         layout.addWidget(ver_group)
         method_group = QGroupBox("升级方式")
         method_group.setStyleSheet(group_style())
@@ -662,6 +664,7 @@ class MainWindow(QMainWindow):
         self.worker.disconnected.connect(self._on_disconnected)
         self.worker.device_info.connect(self._on_device_info)
         self.worker.file_list_ready.connect(self._on_file_list)
+        self.worker.clear_done.connect(self._on_clear_done)
         self.worker.download_progress.connect(self._on_download_progress)
         self.worker.download_done.connect(self._on_download_done)
         self.worker.download_error.connect(self._on_download_error)
@@ -676,13 +679,13 @@ class MainWindow(QMainWindow):
         self.worker.wifi_config.connect(self._on_wifi_config)
         self.worker.wifi_connected.connect(self._on_wifi_connected)
         self.worker.wifi_ftp_ready.connect(self._on_wifi_ftp_ready)
+        self.worker.wifi_dialog_requested.connect(self._on_wifi_dialog_requested)
         self.worker.wifi_done.connect(self._on_wifi_done)
         self.worker.transcription_status.connect(self._on_transcription_status)
         self.worker.ota_progress.connect(self._on_ota_progress)
         self.worker.ota_completed.connect(self._on_ota_completed)
         self.worker.log_msg.connect(self._append_log)
         self.worker.status_msg.connect(self.status_bar.showMessage)
-        self.worker.wifi_dialog_requested.connect(self._on_wifi_dialog_requested)
         self.btn_scan.clicked.connect(self._do_scan)
         self.btn_stop.clicked.connect(self._do_stop_scan)
         self.btn_connect.clicked.connect(self._do_connect)
@@ -706,7 +709,7 @@ class MainWindow(QMainWindow):
         self.btn_start_stream.clicked.connect(self._do_start_stream)
         self.btn_stop_stream.clicked.connect(self._do_stop_stream)
         self.btn_get_asr_status.clicked.connect(self._do_refresh_transcription)
-        self.btn_query_fw.clicked.connect(self._do_query_fw_version)
+        self.btn_query_dsp.clicked.connect(self._do_query_dsp_version)
         self.btn_select_firmware.clicked.connect(self._do_select_firmware)
         self.btn_start_ota.clicked.connect(self._do_start_ota)
         self.btn_mcu_query_fw.clicked.connect(self._do_mcu_query_fw_version)
@@ -714,6 +717,7 @@ class MainWindow(QMainWindow):
         self.btn_mcu_start_ota.clicked.connect(self._do_mcu_start_ota)
         self.btn_mcu_abort_ota.clicked.connect(self._do_mcu_abort_ota)
         self.btn_clear_log.clicked.connect(self.log_view.clear)
+        self.btn_set_stream_dir_btn.clicked.connect(self._do_set_stream_dir)
         self.btn_save_log.clicked.connect(self._do_save_log)
         self._act_auto_cfg.triggered.connect(self._do_auto_cfg)
 
@@ -747,9 +751,11 @@ class MainWindow(QMainWindow):
 
     def _on_device_found(self, info: dict):
         addr = info["address"]
-        if addr in self._devices:
-            return
+        is_new = addr not in self._devices
+        # 始终更新设备信息（Bleak 会回调两次：先广播包，后合并扫描应答）
         self._devices[addr] = info
+        if not is_new:
+            return
         item = QListWidgetItem()
         name = info["name"] or "Unknown"
         rssi = info.get("rssi", -100)
@@ -771,6 +777,7 @@ class MainWindow(QMainWindow):
         info = self._devices.get(addr)
         if not info:
             return
+        self._current_device = info  # 保存广播包数据（含 mfg_data，用于解析 SN）
         self._append_log(f"{'='*50}\n🔗 连接到 {info['name']} [{addr}]", "info")
         self.worker.connect_device(info["device"])
         self.btn_connect.setEnabled(False)
@@ -793,52 +800,71 @@ class MainWindow(QMainWindow):
         self.conn_status.setStyleSheet(f"color: {COLORS['text_muted']}; font-size: 12px; padding: 4px 0;")
         self.btn_connect.setEnabled(len(self.device_list.selectedItems()) > 0)
         self.btn_disconnect.setEnabled(False)
-        self._reset_info_cards()
 
     def _on_device_info(self, info: dict):
         bat = info.get("battery")
-        self.card_bat.set_value(f"{(bat or 0)*10}%" if bat is not None else "--")
-        self.card_ver.set_value(info.get("version") or "--")
-        self.card_fmt.set_value(info.get("audio_fmt") or "--")
-        sto = info.get("storage")
-        self.card_storage.set_value(f"{sto}%" if sto is not None else "--")
+        cap = info.get("storage_capacity")
+        pct = info.get("storage_used_pct")
         if "device_name" in info:
             self._info_labels["device_name"].setText(info["device_name"])
-        if "address" in info:
-            self._info_labels["address"].setText(info["address"])
         if "device_id" in info:
             device_id_hex = str(info["device_id"])
             try:
-                device_id_bytes = bytes.fromhex(device_id_hex)
+                raw = bytes.fromhex(device_id_hex)
                 ascii_chars = []
-                for b in device_id_bytes:
+                for b in raw:
                     if 32 <= b <= 126:
                         ascii_chars.append(chr(b))
                     else:
                         ascii_chars.append(f"\\x{b:02X}")
-                device_id_ascii = "".join(ascii_chars)
-                self._info_labels["device_id"].setText(device_id_ascii)
+                self._info_labels["device_id"].setText("".join(ascii_chars))
             except Exception:
                 self._info_labels["device_id"].setText(device_id_hex)
-        for key in ["version", "audio_fmt"]:
-            if key in info:
-                self._info_labels.get(key, QLabel()).setText(str(info[key]))
+        if "address" in info:
+            self._info_labels["address"].setText(info["address"])
+        if "wifi_mac" in info:
+            self._info_labels["wifi_mac"].setText(info["wifi_mac"])
+        # SN 序列号从蓝牙广播包 manufacturer_data 解析（固件 V2.06+ 已追加 snID）
+        sn_found = False
+        if "sn_id" in info and info["sn_id"]:
+            self._info_labels["sn_id"].setText(str(info["sn_id"]))
+            sn_found = True
+        elif self._current_device and "mfg_data" in self._current_device:
+            for cid, mfg_bytes in self._current_device["mfg_data"].items():
+                if len(mfg_bytes) >= 22:
+                    sn_raw = mfg_bytes[6:22]
+                    # 全 0xFF 表示 flash 未烧录
+                    if all(b == 0xFF for b in sn_raw):
+                        self._info_labels["sn_id"].setText("空")
+                        sn_found = True
+                    else:
+                        try:
+                            sn_str = sn_raw.decode("utf-8", errors="replace").strip("\x00").strip()
+                            if sn_str:
+                                self._info_labels["sn_id"].setText(sn_str)
+                                sn_found = True
+                        except Exception:
+                            pass
+                else:
+                    pass
+        if "mcu_version" in info:
+            self._info_labels["mcu_version"].setText(info["mcu_version"])
+        if "dsp_version" in info:
+            self._info_labels["dsp_version"].setText(info["dsp_version"])
+        if "audio_fmt" in info:
+            self._info_labels["audio_fmt"].setText(str(info["audio_fmt"]))
         if "realtime_asr" in info:
             self._info_labels["realtime_asr"].setText("已启用" if info["realtime_asr"] else "未启用")
         if bat is not None:
             self._info_labels["battery"].setText(f"{'█'*bat}{'░'*(10-bat)} {bat*10}%")
-        if sto is not None:
-            self._info_labels["storage"].setText(f"{sto}%")
+        if cap and pct is not None:
+            self._info_labels["storage"].setText(f"{pct}%({cap})")
         if "mtu" in info:
             self._info_labels["mtu"].setText(f"{info['mtu']} Bytes")
         if "conn_interval" in info:
             self._info_labels["conn_interval"].setText(f"{info['conn_interval']} ms")
         else:
             self._info_labels["conn_interval"].setText("系统自动管理")
-
-    def _reset_info_cards(self):
-        for c in [self.card_bat, self.card_ver, self.card_fmt, self.card_storage]:
-            c.set_value("--")
 
     # ── 文件管理 ──────────────────────────────────────────────
     def _do_refresh_info(self):
@@ -1075,7 +1101,9 @@ class MainWindow(QMainWindow):
 
     def _on_delete_done(self, filename: str, ok: bool):
         if ok:
-            self.worker.list_files()
+            self._append_log(f"✅ 已删除 {filename}，刷新文件列表...", "ok")
+            # 延时 500ms 再刷新列表，确保设备完成删除
+            QTimer.singleShot(500, self.worker.list_files)
 
     def _on_ftp_delete_done(self, filename: str, ok: bool):
         if ok and self._wifi_ftp_info:
@@ -1099,6 +1127,17 @@ class MainWindow(QMainWindow):
             self._wifi_info_fetching = False
             QMessageBox.warning(self, "WiFi连接失败", f"自动连接WiFi失败：{message}\n\n请手动连接到设备的WiFi热点后重试。")
 
+    def _on_wifi_ftp_ready(self, ftp_info: dict):
+        ftp_ip = ftp_info.get("ftp_ip", "--")
+        ftp_port = ftp_info.get("ftp_port", "21")
+        self._append_log(f"📡 步骤5/6: FTP信息获取成功 - {ftp_ip}:{ftp_port}", "ok")
+        self._wifi_ftp_info = ftp_info
+        if hasattr(self, "lbl_wifi_ssid"):
+            self.lbl_wifi_ssid.setText(f"SSID: {ftp_info.get('ssid', '--')}")
+            self.lbl_wifi_password.setText(f"密码: {ftp_info.get('wifi_password', '--')}")
+            self.lbl_ftp_info.setText(f"FTP: {ftp_ip}:{ftp_port}")
+        self._append_log("✅ WiFi快传已就绪！", "ok")
+
     def _on_wifi_dialog_requested(self, title: str, text: str):
         """Show WiFi connection dialog on main thread (thread-safe)."""
         msg_box = QMessageBox(self)
@@ -1111,20 +1150,16 @@ class MainWindow(QMainWindow):
         reply = msg_box.exec()
         self.worker.submit(self.worker._set_dialog_result(reply))
 
-    def _on_wifi_ftp_ready(self, ftp_info: dict):
-        ftp_ip = ftp_info.get("ftp_ip", "--")
-        ftp_port = ftp_info.get("ftp_port", "21")
-        self._append_log(f"📡 步骤5/6: FTP信息获取成功 - {ftp_ip}:{ftp_port}", "ok")
-        self._wifi_ftp_info = ftp_info
-        if hasattr(self, "lbl_wifi_ssid"):
-            self.lbl_wifi_ssid.setText(f"SSID: {ftp_info.get('ssid', '--')}")
-            self.lbl_wifi_password.setText(f"密码: {ftp_info.get('wifi_password', '--')}")
-            self.lbl_ftp_info.setText(f"FTP: {ftp_ip}:{ftp_port}")
-        self._append_log("✅ WiFi快传已就绪！", "ok")
-
     def _on_ftp_clear_done(self, ok: bool):
         if ok and self._wifi_ftp_info:
             self.worker.ftp_list_files(self._wifi_ftp_info)
+
+    def _on_clear_done(self, ok: bool):
+        if ok:
+            self._append_log("✅ 清空完成，刷新文件列表...", "ok")
+            self.worker.list_files()
+        else:
+            self._append_log("❌ 清空失败", "err")
 
     # ── WiFi ──────────────────────────────────────────────────
     def _do_wifi_info(self):
@@ -1152,7 +1187,20 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "WiFi", f"WiFi {action}失败，请重试")
 
     def _do_clear_all(self):
-        self.worker.get_wifi_info()
+        if not self._connected:
+            self._warn("请先连接设备")
+            return
+        ans = QMessageBox.question(self, "清空全部",
+            "确认清空设备上所有录音文件？\n\n此操作不可恢复！",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        if self._transfer_mode == "bluetooth":
+            self.worker.clear_all_files()
+        else:
+            if not self._check_wifi_ftp_ready():
+                return
+            self.worker.ftp_clear_all(self._wifi_ftp_info)
 
     def _on_wifi_info(self, info: dict):
         if hasattr(self, "lbl_wifi_ssid"):
@@ -1287,7 +1335,7 @@ class MainWindow(QMainWindow):
         if "_dsp_version" in status:
             ver = status["_dsp_version"]
             display = ver if ver else "--"
-            self.lbl_fw_version.setText(f"当前固件版本: {display}")
+            self.lbl_dsp_version.setText(f"当前 DSP 固件版本: {display}")
         if "_asr_set" in status:
             ok = status.get("_asr_ok", False)
             en = status.get("_asr_set", False)
@@ -1299,6 +1347,12 @@ class MainWindow(QMainWindow):
 
     # ── OTA 升级处理 ─────────────────────────────────────────
     def _do_query_fw_version(self):
+        if not self._connected:
+            self._warn("请先连接设备")
+            return
+        self.worker.query_fw_version()
+
+    def _do_query_dsp_version(self):
         if not self._connected:
             self._warn("请先连接设备")
             return
@@ -1372,7 +1426,7 @@ class MainWindow(QMainWindow):
             self._warn("请先连接设备")
             return
         self.worker.query_fw_version()
-        self._append_log("🔍 [MCU OTA] 查询设备固件版本（0x88）...", "info")
+        self._append_log("🔍 [MCU OTA] 查询设备固件版本（0x15）...", "info")
 
     def _do_mcu_select_firmware(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择 MCU 固件文件（mcu.img）", "", "固件文件 (*.img);;所有文件 (*)")
