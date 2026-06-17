@@ -16,7 +16,7 @@ FILE_FORMAT = {0x00: "MP3", 0x01: "WAV", 0x02: "OPUSv1", 0x03: "OPUSv2"}
 
 # ── 应用信息 ────────────────────────────────────────────────
 APP_NAME = "AI-PEN BLE Manager"
-APP_VERSION = "v1.1.1"
+APP_VERSION = "v1.1.5"
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".ai_pen_gui.json")
 
 # ── 配色方案 ────────────────────────────────────────────────
