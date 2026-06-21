@@ -37,6 +37,7 @@ class MainWindow(QMainWindow):
         self._connected = False
         self._stream_total_bytes = 0
         self._firmware_path = ""
+        self._firmware_crc = None
         self._mcu_firmware_path = ""
         self._pending_wifi_ota = False
         self._pending_downloads: List[Dict] = []
@@ -481,7 +482,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(method_group)
         file_group = QGroupBox("固件文件（将自动重命名为 audio.bin 并通过 WiFi 上传）")
         file_group.setStyleSheet(group_style())
-        file_row = QHBoxLayout(file_group)
+        file_layout = QVBoxLayout(file_group)
+        file_row = QHBoxLayout()
         self.lbl_firmware_path = QLabel("未选择固件文件")
         self.lbl_firmware_path.setStyleSheet(f"color: {COLORS['text_muted']};")
         self.lbl_firmware_path.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -489,6 +491,17 @@ class MainWindow(QMainWindow):
         self.btn_select_firmware.setStyleSheet(btn_style(COLORS["accent"]))
         file_row.addWidget(self.lbl_firmware_path)
         file_row.addWidget(self.btn_select_firmware)
+        file_layout.addLayout(file_row)
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(20)
+        self.lbl_fw_size = QLabel("大小: --")
+        self.lbl_fw_crc = QLabel("CRC16: --")
+        for lbl in [self.lbl_fw_size, self.lbl_fw_crc]:
+            lbl.setStyleSheet(f"color: {COLORS['text_muted']}; font-size: 12px;")
+        meta_row.addWidget(self.lbl_fw_size)
+        meta_row.addWidget(self.lbl_fw_crc)
+        meta_row.addStretch()
+        file_layout.addLayout(meta_row)
         layout.addWidget(file_group)
         prog_group = QGroupBox("升级进度")
         prog_group.setStyleSheet(group_style())
@@ -1306,12 +1319,20 @@ class MainWindow(QMainWindow):
 
     def _do_select_firmware(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择固件文件", "", "固件文件 (*.lwf *.hex);;所有文件 (*)")
-        if path:
-            self._firmware_path = path
-            file_size = os.path.getsize(path)
-            self.lbl_firmware_path.setText(f"{os.path.basename(path)}  ({fmt_size(file_size)})")
-            self.lbl_firmware_path.setStyleSheet(f"color: {COLORS['accent2']};")
-            self._append_log(f"📦 已选择固件: {os.path.basename(path)}  ({fmt_size(file_size)})", "info")
+        if not path:
+            return
+        self._firmware_path = path
+        file_size = os.path.getsize(path)
+        fw_crc = crc16(open(path, "rb").read())
+        self._firmware_crc = fw_crc
+        self.lbl_firmware_path.setText(f"{os.path.basename(path)}  ({fmt_size(file_size)})")
+        self.lbl_firmware_path.setStyleSheet(f"color: {COLORS['accent2']};")
+        self.lbl_fw_size.setText(f"大小: {fmt_size(file_size)}")
+        self.lbl_fw_crc.setText(f"CRC16: 0x{fw_crc:04X}")
+        self._append_log(
+            f"📦 已选择固件: {os.path.basename(path)}  ({fmt_size(file_size)})  CRC16=0x{fw_crc:04X}",
+            "info",
+        )
 
     def _do_start_ota(self):
         if not self._connected:
@@ -1321,8 +1342,10 @@ class MainWindow(QMainWindow):
             self._warn("请先选择有效的固件文件")
             return
         mode = "WiFi OTA"
+        file_size = os.path.getsize(self._firmware_path)
+        crc_text = f"CRC16: 0x{self._firmware_crc:04X}\n" if self._firmware_crc is not None else ""
         ans = QMessageBox.warning(self, "确认 OTA 升级",
-            f"⚠️  即将开始 {mode} 升级\n\n固件: {os.path.basename(self._firmware_path)}\n大小: {fmt_size(os.path.getsize(self._firmware_path))}\n\n升级中请勿断开连接或关闭设备！\n确认继续？",
+            f"⚠️  即将开始 {mode} 升级\n\n固件: {os.path.basename(self._firmware_path)}\n大小: {fmt_size(file_size)}\n{crc_text}\n升级中请勿断开连接或关闭设备！\n确认继续？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if ans != QMessageBox.StandardButton.Yes:
             return
