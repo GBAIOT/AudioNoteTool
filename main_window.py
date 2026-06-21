@@ -753,24 +753,39 @@ class MainWindow(QMainWindow):
         self.btn_scan.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.scan_progress.setVisible(False)
+        self._rebuild_device_list()
         auto_mac = self.config.get("auto_connect_mac", "").upper().strip()
         if auto_mac and auto_mac in self._devices:
             self._append_log(f"🔗 自动连接: {auto_mac}", "info")
             self.worker.connect_device(self._devices[auto_mac]["device"])
 
-    def _on_device_found(self, info: dict):
-        addr = info["address"]
-        if addr in self._devices:
-            return
-        self._devices[addr] = info
+    def _make_device_list_item(self, info: dict) -> QListWidgetItem:
         item = QListWidgetItem()
         name = info["name"] or "Unknown"
+        addr = info["address"]
         rssi = info.get("rssi", -100)
-        sig_color = COLORS["success"] if rssi > -60 else COLORS["warning"] if rssi > -80 else COLORS["danger"]
         item.setText(f"{name}\n{addr}\nRSSI: {rssi} dBm")
         item.setData(Qt.ItemDataRole.UserRole, addr)
         item.setForeground(QColor(COLORS["text_main"]))
-        self.device_list.addItem(item)
+        return item
+
+    def _rebuild_device_list(self):
+        selected_addr = None
+        if self.device_list.selectedItems():
+            selected_addr = self.device_list.selectedItems()[0].data(Qt.ItemDataRole.UserRole)
+        self.device_list.clear()
+        for info in sorted(self._devices.values(), key=lambda d: d.get("rssi", -100), reverse=True):
+            self.device_list.addItem(self._make_device_list_item(info))
+        if selected_addr:
+            for i in range(self.device_list.count()):
+                item = self.device_list.item(i)
+                if item.data(Qt.ItemDataRole.UserRole) == selected_addr:
+                    self.device_list.setCurrentItem(item)
+                    break
+
+    def _on_device_found(self, info: dict):
+        self._devices[info["address"]] = info
+        self._rebuild_device_list()
 
     def _on_device_selected(self):
         self.btn_connect.setEnabled(len(self.device_list.selectedItems()) > 0 and not self._connected)
