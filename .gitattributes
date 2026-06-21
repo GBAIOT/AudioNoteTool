@@ -1,0 +1,8 @@
+# 让 Git 自动识别文本文件，并规范为 LF
+* text=auto
+
+# 针对特定文件类型，强制使用 LF (如 shell 脚本)
+*.sh text eol=lf
+
+# 针对特定文件类型，强制使用 CRLF (如 Windows 批处理)
+*.bat text eol=crlf
