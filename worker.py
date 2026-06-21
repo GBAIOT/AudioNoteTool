@@ -581,19 +581,7 @@ class BleWorker(QObject):
         return "en0"
 
     async def _get_macos_current_ssid(self, iface: str) -> Optional[str]:
-        code, out, _ = await self._run_system_cmd("networksetup", "-getairportnetwork", iface)
-        if code == 0 and out:
-            for prefix in (
-                "You are connected to Wi-Fi network: ",
-                "You are connected to Wi-fi network: ",
-                "Current Wi-Fi Network: ",
-                "You are connected to AirPort network: ",
-            ):
-                if prefix in out:
-                    return out.split(prefix, 1)[1].strip()
-            if ": " in out and "not associated" not in out.lower():
-                return out.rsplit(": ", 1)[-1].strip()
-
+        # 优先用 airport -I（Intel/M 系列都可靠）
         airport = (
             "/System/Library/PrivateFrameworks/Apple80211.framework"
             "/Versions/Current/Resources/airport"
@@ -607,11 +595,42 @@ class BleWorker(QObject):
                         ssid = stripped.split(":", 1)[1].strip()
                         if ssid:
                             return ssid
+
+        # 兜底：networksetup
+        code, out, _ = await self._run_system_cmd("networksetup", "-getairportnetwork", iface)
+        if code == 0 and out:
+            if "not associated" in out.lower():
+                return None
+            for prefix in (
+                "You are connected to Wi-Fi network: ",
+                "You are connected to Wi-fi network: ",
+                "Current Wi-Fi Network: ",
+                "You are connected to AirPort network: ",
+            ):
+                if prefix in out:
+                    return out.split(prefix, 1)[1].strip()
+            if ": " in out:
+                return out.rsplit(": ", 1)[-1].strip()
+        return None
+
+    async def _get_macos_wifi_ip(self, iface: str) -> Optional[str]:
+        """通过 ifconfig 获取 WiFi 接口的 IPv4 地址"""
+        import re
+        code, out, _ = await self._run_system_cmd("ifconfig", iface)
+        if code == 0:
+            m = re.search(r'inet\s+(\d+\.\d+\.\d+\.\d+)', out)
+            if m:
+                return m.group(1)
         return None
 
     async def _is_macos_wifi_connected(self, iface: str, target_ssid: str) -> bool:
+        # 优先用 SSID 检测
         current = await self._get_macos_current_ssid(iface)
         if current and current == target_ssid:
+            return True
+        # SSID 检测不到时，兜底检查是否拿到了设备热点网段的 IP（192.168.4.x）
+        ip = await self._get_macos_wifi_ip(iface)
+        if ip and ip.startswith("192.168.4."):
             return True
         return False
 
@@ -930,6 +949,8 @@ class BleWorker(QObject):
             # 步骤5: 连接FTP
             self.log_msg.emit("🔗 步骤5/9: 连接FTP服务器...", "info")
             self.ota_progress.emit(44, 100, "正在连接FTP服务器...")
+            # 等待路由表更新（DHCP 刚拿到 IP 时可能路由还没生效）
+            await asyncio.sleep(2)
             ftp = ftplib.FTP()
             ftp.connect(ftp_ip, ftp_port, timeout=30)
             ftp.login(ftp_user, ftp_pass)
