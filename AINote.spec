@@ -67,13 +67,12 @@ a = Analysis(
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
+# onedir：依赖直接放在 .app 内，避免 onefile 每次启动解压导致“闪退后延迟打开”
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
     [],
+    exclude_binaries=True,
     name="AINote",
     debug=False,
     bootloader_ignore_signals=False,
@@ -89,8 +88,19 @@ exe = EXE(
     entitlements_file=None,
 )
 
-app = BUNDLE(
+coll = COLLECT(
     exe,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    strip=False,
+    upx=True,
+    upx_exclude=[],
+    name="AINote",
+)
+
+app = BUNDLE(
+    coll,
     name="AINote.app",
     icon=None,
     bundle_identifier="com.walink.ainote",
