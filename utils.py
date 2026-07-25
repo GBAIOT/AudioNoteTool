@@ -51,12 +51,50 @@ def parse_std_frame(data: bytes) -> Optional[Dict]:
     return None
 
 
-def parse_audio_frame(data: bytes) -> Optional[Dict]:
-    """解析单个音频数据帧（支持 0xFF 和 0xFE 两种帧头格式）"""
-    if len(data) < 8:
+# BLE 0x84 音频推流包规格（与 App bleAudioPacketProfile 对齐）
+# 旧：328 = FF FF FF + 包号3 + 载荷320 + CRC2
+# 新：505 = FE FE FE + 包号3 + 载荷497 + CRC2
+AUDIO_FRAME_SIZE_LEGACY = 328
+AUDIO_PAYLOAD_SIZE_LEGACY = 320
+AUDIO_FRAME_SIZE_EXT = 505
+AUDIO_PAYLOAD_SIZE_EXT = 497
+AUDIO_HEADER_LEGACY = b"\xFF\xFF\xFF"
+AUDIO_HEADER_EXT = b"\xFE\xFE\xFE"
+
+
+def resolve_audio_packet_profile(data: bytes) -> Optional[Dict]:
+    """按包头判定音频推流规格。返回 None 表示非音频帧头。"""
+    if not data or len(data) < 3:
         return None
     header = data[:3]
-    if header not in (b'\xFF\xFF\xFF', b'\xFE\xFE\xFE'):
+    if header == AUDIO_HEADER_LEGACY:
+        return {
+            "kind": "legacy",
+            "frame_size": AUDIO_FRAME_SIZE_LEGACY,
+            "payload_size": AUDIO_PAYLOAD_SIZE_LEGACY,
+            "is_new_format": False,
+        }
+    if header == AUDIO_HEADER_EXT:
+        return {
+            "kind": "ext",
+            "frame_size": AUDIO_FRAME_SIZE_EXT,
+            "payload_size": AUDIO_PAYLOAD_SIZE_EXT,
+            "is_new_format": True,
+        }
+    return None
+
+
+def parse_audio_frame(data: bytes) -> Optional[Dict]:
+    """解析单个音频数据帧（FF/328 与 FE/505）"""
+    if len(data) < 8:
+        return None
+    profile = resolve_audio_packet_profile(data)
+    if not profile:
+        return None
+    # 完整帧按规格长度校验；末包允许短于 frame_size
+    if len(data) >= profile["frame_size"]:
+        data = data[: profile["frame_size"]]
+    elif len(data) < 8:
         return None
     pkt_no = (data[3] << 16) | (data[4] << 8) | data[5]
     crc_payload = data[:-2]
@@ -64,11 +102,12 @@ def parse_audio_frame(data: bytes) -> Optional[Dict]:
     crc_calc = crc16(crc_payload)
     if crc_calc != crc_recv:
         return None
-    audio_data = data[6:-2]
     return {
         "pkt_no": pkt_no,
-        "audio_data": audio_data,
-        "is_new_format": header == b'\xFE\xFE\xFE',
+        "audio_data": data[6:-2],
+        "is_new_format": profile["is_new_format"],
+        "frame_size": len(data),
+        "payload_size": len(data) - 8,
     }
 
 
@@ -81,7 +120,7 @@ def _extract_audio_frames_from_buffer(data: bytes) -> List[Dict]:
     while offset < len(data) - 7:
         header_pos = -1
         for i in range(offset, len(data) - 2):
-            if data[i:i + 3] in (b'\xFF\xFF\xFF', b'\xFE\xFE\xFE'):
+            if data[i : i + 3] in (AUDIO_HEADER_LEGACY, AUDIO_HEADER_EXT):
                 header_pos = i
                 break
         if header_pos == -1:
@@ -90,28 +129,24 @@ def _extract_audio_frames_from_buffer(data: bytes) -> List[Dict]:
         remaining = data[frame_start:]
         if len(remaining) < 8:
             break
-        header = remaining[:3]
-        pkt_no = (remaining[3] << 16) | (remaining[4] << 8) | remaining[5]
-        candidate_lengths = [248, 296, 328, 505]
+        profile = resolve_audio_packet_profile(remaining)
+        # 优先按包头规格切包，再兼容历史短包长度
+        preferred = [profile["frame_size"]] if profile else []
+        candidate_lengths = preferred + [n for n in (248, 296, 328, 505) if n not in preferred]
         parsed = False
         for total_len in candidate_lengths:
             if len(remaining) < total_len:
                 continue
-            candidate_frame = remaining[:total_len]
-            crc_payload = candidate_frame[:-2]
-            crc_recv = struct.unpack_from("<H", candidate_frame, total_len - 2)[0]
-            crc_calc = crc16(crc_payload)
-            if crc_calc == crc_recv:
-                audio_data = candidate_frame[6:-2]
-                valid_frames.append({
-                    "pkt_no": pkt_no,
-                    "audio_data": audio_data,
-                    "is_new_format": header == b'\xFE\xFE\xFE',
-                })
+            frame = parse_audio_frame(remaining[:total_len])
+            if frame:
+                valid_frames.append(frame)
                 offset = frame_start + total_len
                 parsed = True
                 break
         if not parsed:
+            # 数据不足一整包时停止，留给后续粘包；否则跳过伪帧头
+            if profile and len(remaining) < profile["frame_size"]:
+                break
             offset = frame_start + 3
     return valid_frames
 

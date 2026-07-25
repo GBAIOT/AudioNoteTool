@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import (
     QTableWidgetItem, QHeaderView, QTextEdit, QProgressBar, QFileDialog, QDialog,
     QFormLayout, QMenuBar, QMenu, QStatusBar, QGroupBox, QTabWidget, QCheckBox,
     QAbstractItemView, QScrollArea, QSizePolicy, QComboBox, QRadioButton,
-    QMessageBox,
+    QMessageBox, QSpinBox,
 )
 from PyQt6.QtCore import Qt, QTimer, QSize
 from PyQt6.QtGui import QFont, QColor, QTextCursor, QAction
@@ -37,6 +37,7 @@ class MainWindow(QMainWindow):
         self._connected = False
         self._stream_total_bytes = 0
         self._firmware_path = ""
+        self._firmware_crc = None
         self._mcu_firmware_path = ""
         self._pending_wifi_ota = False
         self._pending_downloads: List[Dict] = []
@@ -174,6 +175,7 @@ class MainWindow(QMainWindow):
         self.tab_widget.addTab(self._build_transcription_tab(), "📝 实时转录")
         self.tab_widget.addTab(self._build_ota_tab(), "🔄 DSP OTA")
         self.tab_widget.addTab(self._build_mcu_ota_tab(), "🔧 MCU OTA")
+        self.tab_widget.addTab(self._build_cmd_send_tab(), "📤 指令发送")
         layout.addWidget(self.tab_widget, 1)
         return panel
 
@@ -481,7 +483,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(method_group)
         file_group = QGroupBox("固件文件（将自动重命名为 audio.bin 并通过 WiFi 上传）")
         file_group.setStyleSheet(group_style())
-        file_row = QHBoxLayout(file_group)
+        file_layout = QVBoxLayout(file_group)
+        file_row = QHBoxLayout()
         self.lbl_firmware_path = QLabel("未选择固件文件")
         self.lbl_firmware_path.setStyleSheet(f"color: {COLORS['text_muted']};")
         self.lbl_firmware_path.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -489,6 +492,17 @@ class MainWindow(QMainWindow):
         self.btn_select_firmware.setStyleSheet(btn_style(COLORS["accent"]))
         file_row.addWidget(self.lbl_firmware_path)
         file_row.addWidget(self.btn_select_firmware)
+        file_layout.addLayout(file_row)
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(20)
+        self.lbl_fw_size = QLabel("大小: --")
+        self.lbl_fw_crc = QLabel("CRC16: --")
+        for lbl in [self.lbl_fw_size, self.lbl_fw_crc]:
+            lbl.setStyleSheet(f"color: {COLORS['text_muted']}; font-size: 12px;")
+        meta_row.addWidget(self.lbl_fw_size)
+        meta_row.addWidget(self.lbl_fw_crc)
+        meta_row.addStretch()
+        file_layout.addLayout(meta_row)
         layout.addWidget(file_group)
         prog_group = QGroupBox("升级进度")
         prog_group.setStyleSheet(group_style())
@@ -618,6 +632,153 @@ class MainWindow(QMainWindow):
         layout.addStretch()
         return w
 
+    def _build_cmd_send_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        tip = QLabel(
+            "自定义十六进制指令调试。自动组帧：输入 cmd(+params)，工具自动加 5A/长度/CRC；"
+            "原始帧：整帧原样发送。交互过程见下方通信日志。"
+        )
+        tip.setStyleSheet(
+            f"color: {COLORS['warning']}; font-weight: bold; font-size: 13px; "
+            f"background: {COLORS['bg_card']}; border-radius: 6px; padding: 10px;"
+        )
+        tip.setWordWrap(True)
+        layout.addWidget(tip)
+
+        mode_group = QGroupBox("发送模式")
+        mode_group.setStyleSheet(group_style())
+        mode_row = QHBoxLayout(mode_group)
+        self.rb_cmd_auto_frame = QRadioButton("自动组帧（cmd + params）")
+        self.rb_cmd_raw_frame = QRadioButton("原始十六进制帧")
+        self.rb_cmd_auto_frame.setChecked(True)
+        for rb in (self.rb_cmd_auto_frame, self.rb_cmd_raw_frame):
+            rb.setStyleSheet(f"color: {COLORS['text_main']};")
+        mode_row.addWidget(self.rb_cmd_auto_frame)
+        mode_row.addWidget(self.rb_cmd_raw_frame)
+        mode_row.addStretch()
+        layout.addWidget(mode_group)
+
+        ch_group = QGroupBox("写入通道")
+        ch_group.setStyleSheet(group_style())
+        ch_row = QHBoxLayout(ch_group)
+        self.rb_cmd_fff1 = QRadioButton("FFF1（主服务，默认）")
+        self.rb_cmd_ffe1 = QRadioButton("FFE1（录音服务，如 0x02/0x80）")
+        self.rb_cmd_fff1.setChecked(True)
+        for rb in (self.rb_cmd_fff1, self.rb_cmd_ffe1):
+            rb.setStyleSheet(f"color: {COLORS['text_main']};")
+        ch_row.addWidget(self.rb_cmd_fff1)
+        ch_row.addWidget(self.rb_cmd_ffe1)
+        ch_row.addStretch()
+        layout.addWidget(ch_group)
+
+        input_group = QGroupBox("指令内容（十六进制）")
+        input_group.setStyleSheet(group_style())
+        input_layout = QVBoxLayout(input_group)
+        self.edit_custom_cmd = QLineEdit()
+        self.edit_custom_cmd.setPlaceholderText(
+            "示例：02   或   80 01 00   或原始帧 5A0302...."
+        )
+        self.edit_custom_cmd.setStyleSheet(
+            input_style()
+            + f"QLineEdit {{ font-family: Menlo, Monaco, Consolas, monospace; font-size: 14px; }}"
+        )
+        self.edit_custom_cmd.setMinimumHeight(40)
+        input_layout.addWidget(self.edit_custom_cmd)
+        ex = QLabel(
+            "示例：\n"
+            "  • 02              → 查询录音状态（自动组帧，建议选 FFE1）\n"
+            "  • 01              → 查询电量\n"
+            "  • 80 01 00        → 开始录音（自动组帧，建议选 FFE1）\n"
+            "  • 5A 03 02 xx xx  → 完整原始帧（原始帧模式）"
+        )
+        ex.setStyleSheet(
+            f"color: {COLORS['text_muted']}; font-size: 11px; "
+            f"background: {COLORS['bg_input']}; border-radius: 6px; padding: 10px;"
+        )
+        ex.setWordWrap(True)
+        input_layout.addWidget(ex)
+        layout.addWidget(input_group)
+
+        opt_group = QGroupBox("选项")
+        opt_group.setStyleSheet(group_style())
+        opt_row = QHBoxLayout(opt_group)
+        self.cb_cmd_wait_resp = QCheckBox("等待设备应答（推荐）")
+        self.cb_cmd_wait_resp.setChecked(True)
+        self.cb_cmd_wait_resp.setStyleSheet(f"color: {COLORS['text_main']};")
+        opt_row.addWidget(self.cb_cmd_wait_resp)
+        opt_row.addStretch()
+        layout.addWidget(opt_group)
+
+        ctrl_group = QGroupBox("发送控制")
+        ctrl_group.setStyleSheet(group_style())
+        ctrl_col = QVBoxLayout(ctrl_group)
+        ctrl_col.setSpacing(10)
+
+        ctrl_row = QHBoxLayout()
+        self.btn_send_custom_cmd = QPushButton("📤  发送指令")
+        self.btn_send_custom_cmd.setStyleSheet(btn_style(COLORS["success"]))
+        self.btn_send_custom_cmd.setMinimumHeight(44)
+        ctrl_row.addWidget(self.btn_send_custom_cmd)
+        ctrl_row.addStretch()
+        ctrl_col.addLayout(ctrl_row)
+
+        burst_row = QHBoxLayout()
+        burst_row.setSpacing(8)
+        lbl_n = QLabel("连续次数:")
+        lbl_n.setStyleSheet(f"color: {COLORS['text_muted']}; font-size: 12px;")
+        self.spin_cmd_burst_count = QSpinBox()
+        self.spin_cmd_burst_count.setRange(1, 9999)
+        self.spin_cmd_burst_count.setValue(10)
+        self.spin_cmd_burst_count.setFixedWidth(90)
+        self.spin_cmd_burst_count.setStyleSheet(self._cmd_spin_style())
+        lbl_ms = QLabel("间隔(ms):")
+        lbl_ms.setStyleSheet(f"color: {COLORS['text_muted']}; font-size: 12px;")
+        self.spin_cmd_burst_interval = QSpinBox()
+        self.spin_cmd_burst_interval.setRange(0, 60000)
+        self.spin_cmd_burst_interval.setValue(100)
+        self.spin_cmd_burst_interval.setSingleStep(10)
+        self.spin_cmd_burst_interval.setFixedWidth(100)
+        self.spin_cmd_burst_interval.setStyleSheet(self._cmd_spin_style())
+        self.btn_send_custom_cmd_burst = QPushButton("🔁  连续发送")
+        self.btn_send_custom_cmd_burst.setStyleSheet(btn_style(COLORS["accent"]))
+        self.btn_send_custom_cmd_burst.setMinimumHeight(40)
+        self.btn_stop_custom_cmd_burst = QPushButton("⏹  停止")
+        self.btn_stop_custom_cmd_burst.setStyleSheet(btn_style(COLORS["danger"]))
+        self.btn_stop_custom_cmd_burst.setMinimumHeight(40)
+        self.btn_stop_custom_cmd_burst.setEnabled(False)
+        for wdg in (
+            lbl_n,
+            self.spin_cmd_burst_count,
+            lbl_ms,
+            self.spin_cmd_burst_interval,
+            self.btn_send_custom_cmd_burst,
+            self.btn_stop_custom_cmd_burst,
+        ):
+            burst_row.addWidget(wdg)
+        burst_row.addStretch()
+        ctrl_col.addLayout(burst_row)
+        layout.addWidget(ctrl_group)
+
+        notes = QLabel(
+            "📌 注意事项：\n"
+            "  • 发送与应答会写入窗口底部「通信日志」（TX / RX）\n"
+            "  • 录音相关命令（0x02 / 0x80 / 0xA4）请优先使用 FFE1 通道\n"
+            "  • 连续发送：按设定次数与间隔重复同一指令，可随时点「停止」\n"
+            "  • MCU/DSP OTA 进行中请勿随意发指令，避免干扰升级"
+        )
+        notes.setStyleSheet(
+            f"color: {COLORS['text_muted']}; font-size: 11px; "
+            f"background: {COLORS['bg_input']}; border-radius: 6px; padding: 10px;"
+        )
+        notes.setWordWrap(True)
+        layout.addWidget(notes)
+        layout.addStretch()
+        return w
+
     def _build_log_panel(self) -> QWidget:
         panel = QWidget()
         layout = QVBoxLayout(panel)
@@ -680,6 +841,7 @@ class MainWindow(QMainWindow):
         self.worker.transcription_status.connect(self._on_transcription_status)
         self.worker.ota_progress.connect(self._on_ota_progress)
         self.worker.ota_completed.connect(self._on_ota_completed)
+        self.worker.custom_cmd_burst_done.connect(self._on_custom_cmd_burst_done)
         self.worker.log_msg.connect(self._append_log)
         self.worker.status_msg.connect(self.status_bar.showMessage)
         self.worker.wifi_dialog_requested.connect(self._on_wifi_dialog_requested)
@@ -713,6 +875,10 @@ class MainWindow(QMainWindow):
         self.btn_mcu_select_firmware.clicked.connect(self._do_mcu_select_firmware)
         self.btn_mcu_start_ota.clicked.connect(self._do_mcu_start_ota)
         self.btn_mcu_abort_ota.clicked.connect(self._do_mcu_abort_ota)
+        self.btn_send_custom_cmd.clicked.connect(self._do_send_custom_cmd)
+        self.edit_custom_cmd.returnPressed.connect(self._do_send_custom_cmd)
+        self.btn_send_custom_cmd_burst.clicked.connect(self._do_send_custom_cmd_burst)
+        self.btn_stop_custom_cmd_burst.clicked.connect(self._do_stop_custom_cmd_burst)
         self.btn_clear_log.clicked.connect(self.log_view.clear)
         self.btn_save_log.clicked.connect(self._do_save_log)
         self._act_auto_cfg.triggered.connect(self._do_auto_cfg)
@@ -1306,12 +1472,20 @@ class MainWindow(QMainWindow):
 
     def _do_select_firmware(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择固件文件", "", "固件文件 (*.lwf *.hex);;所有文件 (*)")
-        if path:
-            self._firmware_path = path
-            file_size = os.path.getsize(path)
-            self.lbl_firmware_path.setText(f"{os.path.basename(path)}  ({fmt_size(file_size)})")
-            self.lbl_firmware_path.setStyleSheet(f"color: {COLORS['accent2']};")
-            self._append_log(f"📦 已选择固件: {os.path.basename(path)}  ({fmt_size(file_size)})", "info")
+        if not path:
+            return
+        self._firmware_path = path
+        file_size = os.path.getsize(path)
+        fw_crc = crc16(open(path, "rb").read())
+        self._firmware_crc = fw_crc
+        self.lbl_firmware_path.setText(f"{os.path.basename(path)}  ({fmt_size(file_size)})")
+        self.lbl_firmware_path.setStyleSheet(f"color: {COLORS['accent2']};")
+        self.lbl_fw_size.setText(f"大小: {fmt_size(file_size)}")
+        self.lbl_fw_crc.setText(f"CRC16: 0x{fw_crc:04X}")
+        self._append_log(
+            f"📦 已选择固件: {os.path.basename(path)}  ({fmt_size(file_size)})  CRC16=0x{fw_crc:04X}",
+            "info",
+        )
 
     def _do_start_ota(self):
         if not self._connected:
@@ -1321,8 +1495,10 @@ class MainWindow(QMainWindow):
             self._warn("请先选择有效的固件文件")
             return
         mode = "WiFi OTA"
+        file_size = os.path.getsize(self._firmware_path)
+        crc_text = f"CRC16: 0x{self._firmware_crc:04X}\n" if self._firmware_crc is not None else ""
         ans = QMessageBox.warning(self, "确认 OTA 升级",
-            f"⚠️  即将开始 {mode} 升级\n\n固件: {os.path.basename(self._firmware_path)}\n大小: {fmt_size(os.path.getsize(self._firmware_path))}\n\n升级中请勿断开连接或关闭设备！\n确认继续？",
+            f"⚠️  即将开始 {mode} 升级\n\n固件: {os.path.basename(self._firmware_path)}\n大小: {fmt_size(file_size)}\n{crc_text}\n升级中请勿断开连接或关闭设备！\n确认继续？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if ans != QMessageBox.StandardButton.Yes:
             return
@@ -1447,6 +1623,101 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.critical(self, "MCU OTA 升级失败", f"❌ {message}")
             self._append_log(f"❌ [MCU OTA] 升级失败：{message}", "err")
+
+    # ── 自定义指令发送 ────────────────────────────────────────
+    def _cmd_spin_style(self) -> str:
+        return f"""
+        QSpinBox {{
+            background-color: {COLORS['bg_input']};
+            color: {COLORS['text_main']};
+            border: 1px solid {COLORS['border']};
+            border-radius: 6px;
+            padding: 6px 8px;
+            font-size: 13px;
+        }}
+        QSpinBox:focus {{
+            border: 1px solid {COLORS['accent']};
+        }}
+        """
+
+    def _custom_cmd_params(self):
+        text = self.edit_custom_cmd.text().strip()
+        if not text:
+            self._warn("请输入指令内容（十六进制）")
+            return None
+        return {
+            "text": text,
+            "raw_frame": self.rb_cmd_raw_frame.isChecked(),
+            "use_ffe1": self.rb_cmd_ffe1.isChecked(),
+            "wait_resp": self.cb_cmd_wait_resp.isChecked(),
+        }
+
+    def _set_cmd_burst_ui(self, running: bool):
+        self._cmd_burst_running = running
+        self.btn_send_custom_cmd.setEnabled(not running)
+        self.btn_send_custom_cmd_burst.setEnabled(not running)
+        self.btn_stop_custom_cmd_burst.setEnabled(running)
+        self.spin_cmd_burst_count.setEnabled(not running)
+        self.spin_cmd_burst_interval.setEnabled(not running)
+
+    def _do_send_custom_cmd(self):
+        if getattr(self, "_cmd_burst_running", False):
+            return
+        if not self._connected:
+            self._warn("请先连接设备")
+            return
+        params = self._custom_cmd_params()
+        if not params:
+            return
+        self._append_log(
+            f"📤 准备发送自定义指令（{'原始帧' if params['raw_frame'] else '自动组帧'} / "
+            f"{'FFE1' if params['use_ffe1'] else 'FFF1'}）: {params['text']}",
+            "info",
+        )
+        self.worker.send_custom_hex(
+            params["text"],
+            raw_frame=params["raw_frame"],
+            use_ffe1=params["use_ffe1"],
+            wait_resp=params["wait_resp"],
+        )
+
+    def _do_send_custom_cmd_burst(self):
+        if getattr(self, "_cmd_burst_running", False):
+            return
+        if not self._connected:
+            self._warn("请先连接设备")
+            return
+        params = self._custom_cmd_params()
+        if not params:
+            return
+        count = self.spin_cmd_burst_count.value()
+        interval_ms = self.spin_cmd_burst_interval.value()
+        self._append_log(
+            f"🔁 开始连续发送 ×{count}，间隔 {interval_ms}ms "
+            f"（{'原始帧' if params['raw_frame'] else '自动组帧'} / "
+            f"{'FFE1' if params['use_ffe1'] else 'FFF1'}）: {params['text']}",
+            "info",
+        )
+        self._set_cmd_burst_ui(True)
+        self.worker.send_custom_hex_burst(
+            params["text"],
+            count=count,
+            interval_ms=interval_ms,
+            raw_frame=params["raw_frame"],
+            use_ffe1=params["use_ffe1"],
+            wait_resp=params["wait_resp"],
+        )
+
+    def _do_stop_custom_cmd_burst(self):
+        self.worker.stop_custom_hex_burst()
+        # 立即恢复按钮，不等待后台应答超时
+        self._set_cmd_burst_ui(False)
+        self._append_log("⏹ 已请求停止连续发送", "warn")
+
+    def _on_custom_cmd_burst_done(self, ok: bool, message: str):
+        if getattr(self, "_cmd_burst_running", False):
+            self._set_cmd_burst_ui(False)
+        self._append_log(message, "ok" if ok else "warn")
 
     # ── 设备控制 ──────────────────────────────────────────────
     def _do_reset(self):
