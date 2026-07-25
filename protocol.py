@@ -816,6 +816,110 @@ class AIPenProtocol:
             "file_id": p[2:15].hex().upper() if len(p) >= 15 else "",
         }
 
+    async def send_custom_hex(
+        self,
+        hex_text: str,
+        *,
+        raw_frame: bool = False,
+        use_ffe1: bool = False,
+        wait_resp: bool = True,
+        timeout: float = 8.0,
+        abort_check=None,
+    ) -> Optional[Dict]:
+        """
+        发送自定义十六进制指令。
+        - raw_frame=False：首字节为 cmd，后续为 params，自动 build_frame
+        - raw_frame=True：按完整帧原样发送（通常以 5A 开头）
+        - abort_check：可选回调，返回 True 时中断等待应答
+        """
+        cleaned = (
+            hex_text.strip()
+            .replace(" ", "")
+            .replace(":", "")
+            .replace("-", "")
+            .replace("\n", "")
+            .replace("\t", "")
+        )
+        if cleaned.lower().startswith("0x"):
+            cleaned = cleaned[2:]
+        if not cleaned:
+            self._log("❌ 指令内容为空", "err")
+            return None
+        if len(cleaned) % 2 != 0:
+            self._log("❌ 十六进制长度必须为偶数", "err")
+            return None
+        try:
+            payload = bytes.fromhex(cleaned)
+        except ValueError as e:
+            self._log(f"❌ 十六进制解析失败: {e}", "err")
+            return None
+
+        if raw_frame:
+            frame = payload
+            expect_cmd = payload[2] if len(payload) >= 3 and payload[0] == FRAME_HEADER else None
+        else:
+            cmd = payload[0]
+            params = payload[1:]
+            frame = build_frame(cmd, params)
+            expect_cmd = cmd
+
+        channel = "FFE1" if use_ffe1 else "FFF1"
+        mode = "原始帧" if raw_frame else "自动组帧"
+        self._log(
+            f"📤 [自定义指令] {mode} → {channel}  payload={payload.hex().upper()}  frame={frame.hex().upper()}",
+            "tx",
+        )
+
+        while not self._resp_queue.empty():
+            try:
+                self._resp_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+        if use_ffe1:
+            ok = await self._write_ffe1(frame)
+        else:
+            ok = await self._write_fff1(frame)
+        if not ok:
+            return None
+        if not wait_resp:
+            return {"ok": True, "frame": frame, "resp": None}
+
+        deadline = asyncio.get_event_loop().time() + timeout
+        while asyncio.get_event_loop().time() < deadline:
+            if abort_check and abort_check():
+                self._log("⏹ [自定义指令] 等待应答已中止", "warn")
+                return {"ok": True, "frame": frame, "resp": None, "aborted": True}
+            remain = deadline - asyncio.get_event_loop().time()
+            if remain <= 0:
+                break
+            try:
+                chunk = await asyncio.wait_for(
+                    self._resp_queue.get(), timeout=min(remain, 0.2)
+                )
+            except asyncio.TimeoutError:
+                continue
+            if resolve_audio_packet_profile(chunk):
+                continue
+            parsed = parse_std_frame(chunk)
+            if parsed:
+                if expect_cmd is None or parsed["cmd"] == expect_cmd:
+                    self._log(
+                        f"📥 [自定义指令] 应答 cmd=0x{parsed['cmd']:02X} params={parsed['params'].hex().upper()}",
+                        "rx",
+                    )
+                    return {"ok": True, "frame": frame, "resp": parsed, "raw": chunk}
+                self._log(
+                    f"⚠️  [自定义指令] 收到非目标应答 0x{parsed['cmd']:02X}，继续等待...",
+                    "warn",
+                )
+                continue
+            self._log(f"📥 [自定义指令] 原始应答 [{len(chunk)}B] {chunk.hex().upper()}", "rx")
+            return {"ok": True, "frame": frame, "resp": None, "raw": chunk}
+
+        self._log(f"⏱ [自定义指令] 等待应答超时（{timeout:.0f}s）", "warn")
+        return {"ok": False, "frame": frame, "resp": None, "timeout": True}
+
     # ─── 实时转录控制（0xA4 命令）───────────────────────────────
     async def set_realtime_asr(self, enable: bool) -> bool:
         params = bytes([0x01 if enable else 0x00])
