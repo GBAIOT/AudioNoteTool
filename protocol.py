@@ -9,7 +9,15 @@ from bleak import BleakClient
 from bleak.backends.characteristic import BleakGATTCharacteristic
 
 from .constants import UUID_FFF1, UUID_FFE1, UUID_FFE2, FRAME_HEADER, TIMEOUT_SEC, FILE_FORMAT
-from .utils import crc16, build_frame, parse_std_frame, parse_audio_frame, _extract_audio_frames_from_buffer, fmt_size
+from .utils import (
+    crc16,
+    build_frame,
+    parse_std_frame,
+    parse_audio_frame,
+    _extract_audio_frames_from_buffer,
+    resolve_audio_packet_profile,
+    fmt_size,
+)
 
 
 class AIPenProtocol:
@@ -25,7 +33,7 @@ class AIPenProtocol:
 
     判断 FFE2 数据包类型：
         以 0x5A 开头 → 标准帧（录音控制应答）→ _resp_queue
-        以 0xFF 0xFF 0xFF 开头 → 音频数据包 → _stream_queue
+        以 0xFF 0xFF 0xFF（328）或 0xFE 0xFE 0xFE（505）开头 → 音频数据包 → _stream_queue
         其他 → _resp_queue（兼容）
     """
 
@@ -258,20 +266,19 @@ class AIPenProtocol:
     def _on_ffe2(self, _, data: bytearray):
         """
         FFE2 通知分发：
-          - 0xFF 0xFF 0xFF 开头 → 音频数据包（旧格式）→ _stream_queue
-          - 0x5A 开头且 cmd=0x90 → 音频数据包（新格式）→ _stream_queue
-          - 其他数据（包括 0x5A 标准帧）→ 录音控制应答或其他控制数据 → _resp_queue
+          - 0xFF 0xFF 0xFF（328）/ 0xFE 0xFE 0xFE（505）→ 音频数据包 → _stream_queue
+          - 0x5A 且 cmd=0x90 → 旧版音频包 → _stream_queue
+          - 其他（含 0x5A 标准帧）→ 控制应答 → _resp_queue
         """
         raw = bytes(data)
-        is_audio_packet = False
-
-        if len(raw) >= 3 and raw[0] == 0xFF and raw[1] == 0xFF and raw[2] == 0xFF:
-            is_audio_packet = True
-        elif len(raw) >= 7 and raw[0] == 0x5A and raw[4] == 0x90:
-            is_audio_packet = True
+        profile = resolve_audio_packet_profile(raw)
+        is_audio_packet = bool(profile) or (
+            len(raw) >= 7 and raw[0] == 0x5A and raw[4] == 0x90
+        )
 
         if is_audio_packet:
-            self._log(f"← RX FFE2 AUDIO [{len(raw)}B] {raw.hex().upper()}", "rx")
+            kind = profile["kind"] if profile else "0x90"
+            self._log(f"← RX FFE2 AUDIO [{len(raw)}B][{kind}] {raw.hex().upper()}", "rx")
             self._stream_queue.put_nowait(raw)
         else:
             self._log(f"← RX FFE2 [{len(raw)}B] {raw.hex().upper()}", "rx")
@@ -359,8 +366,8 @@ class AIPenProtocol:
                     )
                     continue
             else:
-                if chunk and chunk[0] == 0xFF:
-                    return {"cmd": cmd, "raw": chunk}
+                if resolve_audio_packet_profile(chunk):
+                    continue
                 self._log(f"⚠️  收到无法解析的数据 ({len(chunk)}B): {chunk.hex().upper()}", "warn")
 
         self._log(f"⏱ 命令 0x{cmd:02X} 超时（{timeout:.0f}s）", "warn")
@@ -481,6 +488,9 @@ class AIPenProtocol:
                     cmd_hex = f"0x{r['cmd']:02X}" if r else "未知"
                     self._log(f"⚠️  收到非文件列表命令的标准帧 (cmd={cmd_hex})，丢弃并继续等待...", "warn")
                     continue
+            elif resolve_audio_packet_profile(chunk):
+                # 列表等待期间偶发推流包（FF/328 或 FE/505），忽略
+                continue
             else:
                 self._log(f"⚠️  收到无效格式的数据包 ({len(chunk)}B)，丢弃并继续等待...", "warn")
                 continue
@@ -626,6 +636,9 @@ class AIPenProtocol:
                 pkt_no = parsed["pkt_no"]
                 audio_data = parsed["audio_data"]
                 is_new_format = parsed["is_new_format"]
+                if received == 0:
+                    kind = "FE/505" if is_new_format else "FF/328"
+                    self._log(f"  推流包规格: {kind}，载荷 {len(audio_data)}B", "info")
 
                 if pkt_no == 0xFFFFFF:
                     finished = True

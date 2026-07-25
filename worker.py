@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import QMessageBox
 from bleak import BleakScanner
 
 from .constants import UUID_FFF1, UUID_FFE1, UUID_FFE2, FILE_FORMAT
-from .utils import crc16, build_frame, fmt_size
+from .utils import crc16, build_frame, fmt_size, parse_audio_frame, resolve_audio_packet_profile
 from .protocol import AIPenProtocol
 
 
@@ -462,17 +462,25 @@ class BleWorker(QObject):
             if not pkt:
                 continue
 
-            if len(pkt) >= 8 and pkt[0] == 0xFF and pkt[1] == 0xFF and pkt[2] == 0xFF:
-                pkt_no = (pkt[3] << 16) | (pkt[4] << 8) | pkt[5]
+            parsed = parse_audio_frame(pkt)
+            if parsed:
+                pkt_no = parsed["pkt_no"]
                 if pkt_no == 0xFFFFFF:
                     self.log_msg.emit(f"📦 实时流结束帧，共 {len(raw_chunks)} 包", "info")
                     break
-                audio = pkt[6: 6 + data_size]
+                audio = parsed["audio_data"]
                 raw_chunks[pkt_no] = audio
                 cnt = len(raw_chunks)
+                if cnt == 1:
+                    kind = "FE/505" if parsed["is_new_format"] else "FF/328"
+                    self.log_msg.emit(f"  📡 实时流包规格: {kind}，载荷 {len(audio)}B", "info")
                 if cnt % 50 == 0:
-                    self.log_msg.emit(f"  📡 已收 {cnt} 包 ({cnt * data_size // 1024} KB)", "info")
+                    total_bytes = sum(len(d) for d in raw_chunks.values())
+                    self.log_msg.emit(f"  📡 已收 {cnt} 包 ({total_bytes // 1024} KB)", "info")
                 self.ota_progress.emit(cnt, 0, f"实时流 {cnt} 包")
+                continue
+
+            if resolve_audio_packet_profile(pkt):
                 continue
 
             elif len(pkt) >= 7 and pkt[0] == 0x5A and pkt[4] == 0x90:
