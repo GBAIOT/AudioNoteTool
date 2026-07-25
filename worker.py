@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import QMessageBox
 from bleak import BleakScanner
 
 from .constants import UUID_FFF1, UUID_FFE1, UUID_FFE2, FILE_FORMAT
-from .utils import crc16, build_frame, fmt_size
+from .utils import crc16, build_frame, fmt_size, parse_audio_frame, resolve_audio_packet_profile
 from .protocol import AIPenProtocol
 
 
@@ -63,6 +63,7 @@ class BleWorker(QObject):
     transcription_text = pyqtSignal(str)
     ota_progress = pyqtSignal(int, int, str)
     ota_completed = pyqtSignal(bool, str)
+    custom_cmd_burst_done = pyqtSignal(bool, str)
     log_msg = pyqtSignal(str, str)
     status_msg = pyqtSignal(str)
     wifi_dialog_requested = pyqtSignal(str, str)  # title, text — shown on main thread
@@ -77,6 +78,7 @@ class BleWorker(QObject):
         self._current_device = None
         self._dialog_event: Optional[asyncio.Event] = None
         self._dialog_result: int = 0
+        self._custom_cmd_burst_abort = False
 
     def set_loop(self, loop: asyncio.AbstractEventLoop):
         self.loop = loop
@@ -194,6 +196,45 @@ class BleWorker(QObject):
 
     def start_ota_wifi(self, firmware_path: str, ftp_info: dict):
         self.submit(self._start_ota_wifi(firmware_path, ftp_info))
+
+    def send_custom_hex(
+        self,
+        hex_text: str,
+        *,
+        raw_frame: bool = False,
+        use_ffe1: bool = False,
+        wait_resp: bool = True,
+    ):
+        self.submit(
+            self._send_custom_hex(
+                hex_text, raw_frame=raw_frame, use_ffe1=use_ffe1, wait_resp=wait_resp
+            )
+        )
+
+    def send_custom_hex_burst(
+        self,
+        hex_text: str,
+        *,
+        count: int,
+        interval_ms: int,
+        raw_frame: bool = False,
+        use_ffe1: bool = False,
+        wait_resp: bool = True,
+    ):
+        self._custom_cmd_burst_abort = False
+        self.submit(
+            self._send_custom_hex_burst(
+                hex_text,
+                count=count,
+                interval_ms=interval_ms,
+                raw_frame=raw_frame,
+                use_ffe1=use_ffe1,
+                wait_resp=wait_resp,
+            )
+        )
+
+    def stop_custom_hex_burst(self):
+        self._custom_cmd_burst_abort = True
 
     # ── 内部异步实现 ─────────────────────────────────
     async def _scan(self, duration: float, name_filter: str, show_all: bool):
@@ -468,17 +509,25 @@ class BleWorker(QObject):
             if not pkt:
                 continue
 
-            if len(pkt) >= 8 and pkt[0] == 0xFF and pkt[1] == 0xFF and pkt[2] == 0xFF:
-                pkt_no = (pkt[3] << 16) | (pkt[4] << 8) | pkt[5]
+            parsed = parse_audio_frame(pkt)
+            if parsed:
+                pkt_no = parsed["pkt_no"]
                 if pkt_no == 0xFFFFFF:
                     self.log_msg.emit(f"📦 实时流结束帧，共 {len(raw_chunks)} 包", "info")
                     break
-                audio = pkt[6: 6 + data_size]
+                audio = parsed["audio_data"]
                 raw_chunks[pkt_no] = audio
                 cnt = len(raw_chunks)
+                if cnt == 1:
+                    kind = "FE/505" if parsed["is_new_format"] else "FF/328"
+                    self.log_msg.emit(f"  📡 实时流包规格: {kind}，载荷 {len(audio)}B", "info")
                 if cnt % 50 == 0:
-                    self.log_msg.emit(f"  📡 已收 {cnt} 包 ({cnt * data_size // 1024} KB)", "info")
+                    total_bytes = sum(len(d) for d in raw_chunks.values())
+                    self.log_msg.emit(f"  📡 已收 {cnt} 包 ({total_bytes // 1024} KB)", "info")
                 self.ota_progress.emit(cnt, 0, f"实时流 {cnt} 包")
+                continue
+
+            if resolve_audio_packet_profile(pkt):
                 continue
 
             elif len(pkt) >= 7 and pkt[0] == 0x5A and pkt[4] == 0x90:
@@ -563,6 +612,85 @@ class BleWorker(QObject):
     async def _start_ota_bluetooth(self, firmware_path: str):
         self.log_msg.emit("⚠️  当前固件版本不支持蓝牙OTA升级，请使用WiFi方式", "warn")
         self.ota_completed.emit(False, "当前固件不支持蓝牙OTA，请使用WiFi升级")
+
+    async def _send_custom_hex(
+        self,
+        hex_text: str,
+        *,
+        raw_frame: bool = False,
+        use_ffe1: bool = False,
+        wait_resp: bool = True,
+    ):
+        if not self._client:
+            self.log_msg.emit("❌ 未连接设备，无法发送指令", "err")
+            return
+        result = await self._client.send_custom_hex(
+            hex_text, raw_frame=raw_frame, use_ffe1=use_ffe1, wait_resp=wait_resp
+        )
+        if not result:
+            self.log_msg.emit("❌ 自定义指令发送失败", "err")
+            return
+        if result.get("timeout"):
+            self.log_msg.emit("⚠️ 指令已发送，但未收到应答", "warn")
+        elif result.get("ok"):
+            self.log_msg.emit("✅ 自定义指令发送完成", "ok")
+
+    async def _send_custom_hex_burst(
+        self,
+        hex_text: str,
+        *,
+        count: int,
+        interval_ms: int,
+        raw_frame: bool = False,
+        use_ffe1: bool = False,
+        wait_resp: bool = True,
+    ):
+        if not self._client:
+            self.log_msg.emit("❌ 未连接设备，无法连续发送", "err")
+            self.custom_cmd_burst_done.emit(False, "❌ 未连接设备，连续发送已取消")
+            return
+        ok_count = 0
+        fail_count = 0
+        abort_check = lambda: self._custom_cmd_burst_abort
+        for i in range(1, count + 1):
+            if self._custom_cmd_burst_abort:
+                msg = f"⏹ 连续发送已停止（完成 {ok_count}/{count}，失败 {fail_count}）"
+                self.log_msg.emit(msg, "warn")
+                self.custom_cmd_burst_done.emit(False, msg)
+                return
+            self.log_msg.emit(f"🔁 连续发送 [{i}/{count}]", "info")
+            result = await self._client.send_custom_hex(
+                hex_text,
+                raw_frame=raw_frame,
+                use_ffe1=use_ffe1,
+                wait_resp=wait_resp,
+                abort_check=abort_check,
+            )
+            if self._custom_cmd_burst_abort:
+                if result and (result.get("ok") or result.get("aborted") or result.get("timeout")):
+                    ok_count += 1
+                msg = f"⏹ 连续发送已停止（完成 {ok_count}/{count}，失败 {fail_count}）"
+                self.log_msg.emit(msg, "warn")
+                self.custom_cmd_burst_done.emit(False, msg)
+                return
+            if result and result.get("ok") and not result.get("timeout"):
+                ok_count += 1
+            elif result and result.get("timeout"):
+                ok_count += 1
+                self.log_msg.emit(f"⚠️ [{i}/{count}] 已发送但应答超时", "warn")
+            else:
+                fail_count += 1
+                self.log_msg.emit(f"❌ [{i}/{count}] 发送失败", "err")
+            if i < count and not self._custom_cmd_burst_abort and interval_ms > 0:
+                # 分段 sleep，便于尽快响应停止
+                remain_ms = interval_ms
+                while remain_ms > 0 and not self._custom_cmd_burst_abort:
+                    step = min(remain_ms, 50)
+                    await asyncio.sleep(step / 1000.0)
+                    remain_ms -= step
+        msg = f"✅ 连续发送结束：成功 {ok_count}/{count}，失败 {fail_count}"
+        self.log_msg.emit(msg, "ok" if fail_count == 0 else "warn")
+        self.custom_cmd_burst_done.emit(fail_count == 0, msg)
 
     async def _run_system_cmd(self, *args: str) -> Tuple[int, str, str]:
         proc = await asyncio.create_subprocess_exec(
