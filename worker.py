@@ -3,7 +3,7 @@ AI-PEN 录音笔蓝牙管理工具 - BLE Worker
 """
 
 import os, asyncio, datetime, struct, platform
-from typing import Optional, List, Dict, Set, Tuple
+from typing import Optional, List, Dict, Tuple
 
 from PyQt6.QtCore import QThread, pyqtSignal, QObject
 from PyQt6.QtWidgets import QMessageBox
@@ -241,25 +241,31 @@ class BleWorker(QObject):
         self._scanning = True
         self.log_msg.emit(f"🔍 开始扫描 (时长 {duration:.0f}s, 过滤: '{name_filter or '无'}')", "info")
         self.status_msg.emit("正在扫描蓝牙设备...")
-        seen: Set[str] = set()
+        found: dict[str, dict] = {}
 
         def cb(device, adv):
             if not self._scanning:
                 return
             addr = device.address
-            if addr in seen:
-                return
-            seen.add(addr)
             name = device.name or adv.local_name or "Unknown"
-            rssi = adv.rssi if adv.rssi else getattr(device, "rssi", -100)
+            rssi = adv.rssi if adv.rssi is not None else getattr(device, "rssi", None)
+            if rssi is None:
+                rssi = -100
             match = True
             if name_filter and not show_all:
                 match = name_filter.lower() in name.lower()
             elif not show_all and name_filter == "":
                 match = True
-            if match:
-                info = {"device": device, "name": name, "address": addr, "rssi": rssi or -100}
-                self.device_found.emit(info)
+            if not match:
+                return
+            prev = found.get(addr)
+            info = {"device": device, "name": name, "address": addr, "rssi": rssi}
+            if prev and prev.get("rssi") == rssi:
+                return
+            is_new = prev is None
+            found[addr] = info
+            self.device_found.emit(info)
+            if is_new:
                 self.log_msg.emit(f"  发现: {name} [{addr}] RSSI={rssi}", "rx")
 
         try:
@@ -272,7 +278,7 @@ class BleWorker(QObject):
 
         self._scanning = False
         self.scan_finished.emit()
-        self.log_msg.emit(f"✅ 扫描完成，共发现 {len(seen)} 台设备", "ok")
+        self.log_msg.emit(f"✅ 扫描完成，共发现 {len(found)} 台设备", "ok")
         self.status_msg.emit("扫描完成")
 
     async def _connect(self, device):
