@@ -9,7 +9,15 @@ from bleak import BleakClient
 from bleak.backends.characteristic import BleakGATTCharacteristic
 
 from .constants import UUID_FFF1, UUID_FFE1, UUID_FFE2, FRAME_HEADER, TIMEOUT_SEC, FILE_FORMAT
-from .utils import crc16, build_frame, parse_std_frame, parse_audio_frame, _extract_audio_frames_from_buffer, fmt_size
+from .utils import (
+    crc16,
+    build_frame,
+    parse_std_frame,
+    parse_audio_frame,
+    _extract_audio_frames_from_buffer,
+    resolve_audio_packet_profile,
+    fmt_size,
+)
 
 
 class AIPenProtocol:
@@ -25,7 +33,7 @@ class AIPenProtocol:
 
     判断 FFE2 数据包类型：
         以 0x5A 开头 → 标准帧（录音控制应答）→ _resp_queue
-        以 0xFF 0xFF 0xFF 开头 → 音频数据包 → _stream_queue
+        以 0xFF 0xFF 0xFF（328）或 0xFE 0xFE 0xFE（505）开头 → 音频数据包 → _stream_queue
         其他 → _resp_queue（兼容）
     """
 
@@ -258,20 +266,19 @@ class AIPenProtocol:
     def _on_ffe2(self, _, data: bytearray):
         """
         FFE2 通知分发：
-          - 0xFF 0xFF 0xFF 开头 → 音频数据包（旧格式）→ _stream_queue
-          - 0x5A 开头且 cmd=0x90 → 音频数据包（新格式）→ _stream_queue
-          - 其他数据（包括 0x5A 标准帧）→ 录音控制应答或其他控制数据 → _resp_queue
+          - 0xFF 0xFF 0xFF（328）/ 0xFE 0xFE 0xFE（505）→ 音频数据包 → _stream_queue
+          - 0x5A 且 cmd=0x90 → 旧版音频包 → _stream_queue
+          - 其他（含 0x5A 标准帧）→ 控制应答 → _resp_queue
         """
         raw = bytes(data)
-        is_audio_packet = False
-
-        if len(raw) >= 3 and raw[0] == 0xFF and raw[1] == 0xFF and raw[2] == 0xFF:
-            is_audio_packet = True
-        elif len(raw) >= 7 and raw[0] == 0x5A and raw[4] == 0x90:
-            is_audio_packet = True
+        profile = resolve_audio_packet_profile(raw)
+        is_audio_packet = bool(profile) or (
+            len(raw) >= 7 and raw[0] == 0x5A and raw[4] == 0x90
+        )
 
         if is_audio_packet:
-            self._log(f"← RX FFE2 AUDIO [{len(raw)}B] {raw.hex().upper()}", "rx")
+            kind = profile["kind"] if profile else "0x90"
+            self._log(f"← RX FFE2 AUDIO [{len(raw)}B][{kind}] {raw.hex().upper()}", "rx")
             self._stream_queue.put_nowait(raw)
         else:
             self._log(f"← RX FFE2 [{len(raw)}B] {raw.hex().upper()}", "rx")
@@ -359,8 +366,8 @@ class AIPenProtocol:
                     )
                     continue
             else:
-                if chunk and chunk[0] == 0xFF:
-                    return {"cmd": cmd, "raw": chunk}
+                if resolve_audio_packet_profile(chunk):
+                    continue
                 self._log(f"⚠️  收到无法解析的数据 ({len(chunk)}B): {chunk.hex().upper()}", "warn")
 
         self._log(f"⏱ 命令 0x{cmd:02X} 超时（{timeout:.0f}s）", "warn")
@@ -481,6 +488,9 @@ class AIPenProtocol:
                     cmd_hex = f"0x{r['cmd']:02X}" if r else "未知"
                     self._log(f"⚠️  收到非文件列表命令的标准帧 (cmd={cmd_hex})，丢弃并继续等待...", "warn")
                     continue
+            elif resolve_audio_packet_profile(chunk):
+                # 列表等待期间偶发推流包（FF/328 或 FE/505），忽略
+                continue
             else:
                 self._log(f"⚠️  收到无效格式的数据包 ({len(chunk)}B)，丢弃并继续等待...", "warn")
                 continue
@@ -626,6 +636,9 @@ class AIPenProtocol:
                 pkt_no = parsed["pkt_no"]
                 audio_data = parsed["audio_data"]
                 is_new_format = parsed["is_new_format"]
+                if received == 0:
+                    kind = "FE/505" if is_new_format else "FF/328"
+                    self._log(f"  推流包规格: {kind}，载荷 {len(audio_data)}B", "info")
 
                 if pkt_no == 0xFFFFFF:
                     finished = True
@@ -802,6 +815,110 @@ class AIPenProtocol:
             "result": p[1] if len(p) > 1 else 0,
             "file_id": p[2:15].hex().upper() if len(p) >= 15 else "",
         }
+
+    async def send_custom_hex(
+        self,
+        hex_text: str,
+        *,
+        raw_frame: bool = False,
+        use_ffe1: bool = False,
+        wait_resp: bool = True,
+        timeout: float = 8.0,
+        abort_check=None,
+    ) -> Optional[Dict]:
+        """
+        发送自定义十六进制指令。
+        - raw_frame=False：首字节为 cmd，后续为 params，自动 build_frame
+        - raw_frame=True：按完整帧原样发送（通常以 5A 开头）
+        - abort_check：可选回调，返回 True 时中断等待应答
+        """
+        cleaned = (
+            hex_text.strip()
+            .replace(" ", "")
+            .replace(":", "")
+            .replace("-", "")
+            .replace("\n", "")
+            .replace("\t", "")
+        )
+        if cleaned.lower().startswith("0x"):
+            cleaned = cleaned[2:]
+        if not cleaned:
+            self._log("❌ 指令内容为空", "err")
+            return None
+        if len(cleaned) % 2 != 0:
+            self._log("❌ 十六进制长度必须为偶数", "err")
+            return None
+        try:
+            payload = bytes.fromhex(cleaned)
+        except ValueError as e:
+            self._log(f"❌ 十六进制解析失败: {e}", "err")
+            return None
+
+        if raw_frame:
+            frame = payload
+            expect_cmd = payload[2] if len(payload) >= 3 and payload[0] == FRAME_HEADER else None
+        else:
+            cmd = payload[0]
+            params = payload[1:]
+            frame = build_frame(cmd, params)
+            expect_cmd = cmd
+
+        channel = "FFE1" if use_ffe1 else "FFF1"
+        mode = "原始帧" if raw_frame else "自动组帧"
+        self._log(
+            f"📤 [自定义指令] {mode} → {channel}  payload={payload.hex().upper()}  frame={frame.hex().upper()}",
+            "tx",
+        )
+
+        while not self._resp_queue.empty():
+            try:
+                self._resp_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+        if use_ffe1:
+            ok = await self._write_ffe1(frame)
+        else:
+            ok = await self._write_fff1(frame)
+        if not ok:
+            return None
+        if not wait_resp:
+            return {"ok": True, "frame": frame, "resp": None}
+
+        deadline = asyncio.get_event_loop().time() + timeout
+        while asyncio.get_event_loop().time() < deadline:
+            if abort_check and abort_check():
+                self._log("⏹ [自定义指令] 等待应答已中止", "warn")
+                return {"ok": True, "frame": frame, "resp": None, "aborted": True}
+            remain = deadline - asyncio.get_event_loop().time()
+            if remain <= 0:
+                break
+            try:
+                chunk = await asyncio.wait_for(
+                    self._resp_queue.get(), timeout=min(remain, 0.2)
+                )
+            except asyncio.TimeoutError:
+                continue
+            if resolve_audio_packet_profile(chunk):
+                continue
+            parsed = parse_std_frame(chunk)
+            if parsed:
+                if expect_cmd is None or parsed["cmd"] == expect_cmd:
+                    self._log(
+                        f"📥 [自定义指令] 应答 cmd=0x{parsed['cmd']:02X} params={parsed['params'].hex().upper()}",
+                        "rx",
+                    )
+                    return {"ok": True, "frame": frame, "resp": parsed, "raw": chunk}
+                self._log(
+                    f"⚠️  [自定义指令] 收到非目标应答 0x{parsed['cmd']:02X}，继续等待...",
+                    "warn",
+                )
+                continue
+            self._log(f"📥 [自定义指令] 原始应答 [{len(chunk)}B] {chunk.hex().upper()}", "rx")
+            return {"ok": True, "frame": frame, "resp": None, "raw": chunk}
+
+        self._log(f"⏱ [自定义指令] 等待应答超时（{timeout:.0f}s）", "warn")
+        return {"ok": False, "frame": frame, "resp": None, "timeout": True}
 
     # ─── 实时转录控制（0xA4 命令）───────────────────────────────
     async def set_realtime_asr(self, enable: bool) -> bool:
