@@ -101,7 +101,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(title)
         filter_row = QHBoxLayout()
         self.filter_edit = QLineEdit()
-        self.filter_edit.setPlaceholderText("过滤设备名...")
+        self.filter_edit.setPlaceholderText("搜索设备名 / MAC...")
         self.filter_edit.setStyleSheet(input_style())
         self.show_all_cb = QCheckBox("全部")
         self.show_all_cb.setStyleSheet(f"color: {COLORS['text_muted']};")
@@ -539,7 +539,7 @@ class MainWindow(QMainWindow):
         ver_row.addWidget(self.lbl_mcu_fw_version, 1)
         ver_row.addWidget(self.btn_mcu_query_fw)
         layout.addWidget(ver_group)
-        file_group = QGroupBox("固件文件（PY32F032，mcu.bin，最大 32 KB）")
+        file_group = QGroupBox("固件文件（PY32F032，MCU OTA 封装 *.img）")
         file_group.setStyleSheet(group_style())
         file_layout = QVBoxLayout(file_group)
         file_row = QHBoxLayout()
@@ -609,7 +609,7 @@ class MainWindow(QMainWindow):
         notes = QLabel(
             "📌 注意事项：\n"
             "  • 仅支持 BLE 蓝牙传输模式（协议 0x89 command，component_type = 2）\n"
-            "  • 固件限于 32 KB（PY32 APP 分区），BLE 传输约 30–60 秒\n"
+            "  • 请使用配套的 MCU OTA .img 封装文件（不要选择 HEX 或裸 BIN）\n"
             "  • 数据由 7194T 缓存至 FATFS mcu.bin 文件，0x90 触发后再经 UART1 烧录 PY32\n"
             "  • 升级完成后设备自动断开蓝牙连接并重启，属正常现象\n"
             "  • 升级过程中请勿发送任何其他 BLE 指令，避免干扰传输"
@@ -754,16 +754,25 @@ class MainWindow(QMainWindow):
         is_new = addr not in self._devices
         # 始终更新设备信息（Bleak 会回调两次：先广播包，后合并扫描应答）
         self._devices[addr] = info
+        item = None
         if not is_new:
-            return
-        item = QListWidgetItem()
+            for index in range(self.device_list.count()):
+                candidate = self.device_list.item(index)
+                if candidate.data(Qt.ItemDataRole.UserRole) == addr:
+                    item = candidate
+                    break
+        if item is None:
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, addr)
+            item.setForeground(QColor(COLORS["text_main"]))
+            self.device_list.addItem(item)
         name = info["name"] or "Unknown"
         rssi = info.get("rssi", -100)
-        sig_color = COLORS["success"] if rssi > -60 else COLORS["warning"] if rssi > -80 else COLORS["danger"]
-        item.setText(f"{name}\n{addr}\nRSSI: {rssi} dBm")
-        item.setData(Qt.ItemDataRole.UserRole, addr)
-        item.setForeground(QColor(COLORS["text_main"]))
-        self.device_list.addItem(item)
+        advertised_mac = info.get("advertised_mac") or "--"
+        item.setText(
+            f"{name}\n广播 MAC: {advertised_mac}\n"
+            f"系统地址: {addr}\nRSSI: {rssi} dBm"
+        )
 
     def _on_device_selected(self):
         self.btn_connect.setEnabled(len(self.device_list.selectedItems()) > 0 and not self._connected)

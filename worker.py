@@ -15,6 +15,36 @@ from .utils import fmt_size, crc16, build_frame
 from .protocol import AIPenProtocol
 
 
+def advertised_mac_from_mfg(mfg_data: dict) -> str:
+    """从 Manufacturer Specific Data 中提取广播携带的 6 字节 MAC。"""
+    for company_id, payload in (mfg_data or {}).items():
+        raw = bytes(payload)
+        if len(raw) < 4:
+            continue
+        # Bleak 将 Manufacturer Specific Data 的前两字节解析为 Company ID，
+        # 本设备广播则把这两个字节作为 MAC 开头，因此需要按小端顺序拼回。
+        mac = bytes([company_id & 0xFF, (company_id >> 8) & 0xFF]) + raw[:4]
+        if not all(b == 0x00 for b in mac) and not all(b == 0xFF for b in mac):
+            return ":".join(f"{b:02X}" for b in mac)
+    return ""
+
+
+def scan_filter_matches(query: str, *values: str) -> bool:
+    """匹配名称或地址；MAC 分隔符不同也视为同一个搜索值。"""
+    needle = query.strip().casefold()
+    if not needle:
+        return True
+    compact_needle = "".join(ch for ch in needle if ch.isalnum())
+    for value in values:
+        candidate = str(value or "").casefold()
+        if needle in candidate:
+            return True
+        compact_candidate = "".join(ch for ch in candidate if ch.isalnum())
+        if compact_needle and compact_needle in compact_candidate:
+            return True
+    return False
+
+
 class AsyncThread(QThread):
     """asyncio 后台线程"""
 
@@ -209,6 +239,13 @@ class BleWorker(QObject):
             name = device.name or adv.local_name or "Unknown"
             rssi = adv.rssi if adv.rssi else getattr(device, "rssi", -100)
             mfg_data = adv.manufacturer_data
+            service_uuids = adv.service_uuids or []
+            name_upper = name.upper()
+            is_ainote = (
+                name_upper.startswith(("YMH", "AI-PEN", "AINOTE"))
+                or any("fff0" in uuid.lower() for uuid in service_uuids)
+            )
+            advertised_mac = advertised_mac_from_mfg(mfg_data) if is_ainote else ""
             # 捕获完整广播/扫描应答数据
             info = {
                 "device": device,
@@ -216,20 +253,22 @@ class BleWorker(QObject):
                 "address": addr,
                 "rssi": rssi or -100,
                 "mfg_data": mfg_data,
+                "advertised_mac": advertised_mac,
                 "service_data": adv.service_data,
-                "service_uuids": adv.service_uuids,
+                "service_uuids": service_uuids,
                 "tx_power": adv.tx_power,
                 "local_name": adv.local_name,
             }
             match = True
             if name_filter and not show_all:
-                match = name_filter.lower() in name.lower()
+                match = scan_filter_matches(name_filter, name, addr, advertised_mac)
             elif not show_all and name_filter == "":
                 match = True
             if match:
                 mfg_len = {k: len(v) for k, v in mfg_data.items()} if mfg_data else {}
                 self.device_found.emit(info)
-                self.log_msg.emit(f"  发现: {name} [{addr}] RSSI={rssi} | Mfg: {mfg_len} | SvcData: {list(adv.service_data.keys()) if adv.service_data else '--'}", "rx")
+                mac_text = advertised_mac or "--"
+                self.log_msg.emit(f"  发现: {name} [{addr}] 广播MAC={mac_text} RSSI={rssi} | Mfg: {mfg_len} | SvcData: {list(adv.service_data.keys()) if adv.service_data else '--'}", "rx")
 
         try:
             async with BleakScanner(cb, scanning_mode="active"):
