@@ -4,7 +4,7 @@ AI-PEN BLE Manager — PyInstaller 打包脚本
 用法:
     pyinstaller AINote.spec
 
-生成单文件可执行文件 (dist/AINote).
+生成 macOS .app 应用包 (dist/AINote.app)。
 """
 import os
 import sys
@@ -67,13 +67,12 @@ a = Analysis(
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
+# onedir：依赖直接放在 .app 内，避免 onefile 每次启动解压导致“闪退后延迟打开”
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
     [],
+    exclude_binaries=True,
     name="AINote",
     debug=False,
     bootloader_ignore_signals=False,
@@ -87,4 +86,29 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    strip=False,
+    upx=True,
+    upx_exclude=[],
+    name="AINote",
+)
+
+app = BUNDLE(
+    coll,
+    name="AINote.app",
+    icon=None,
+    bundle_identifier="com.walink.ainote",
+    info_plist={
+        "CFBundleDisplayName": "AI-PEN BLE Manager",
+        "CFBundleShortVersionString": "1.1.1",
+        "CFBundleVersion": "1.1.1",
+        "NSBluetoothAlwaysUsageDescription": "需要蓝牙权限以扫描和连接录音笔设备",
+        "NSBluetoothPeripheralUsageDescription": "需要蓝牙权限以扫描和连接录音笔设备",
+    },
 )
